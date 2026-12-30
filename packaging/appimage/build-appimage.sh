@@ -122,7 +122,8 @@ build_with_appimagetool() {
   fi
   chmod 0755 "$local_tool" 2>/dev/null || true
 
-  APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$arch" "$local_tool" --no-appstream "$appdir" "$outfile"
+  APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$arch" "$local_tool" --no-appstream "$appdir" "$outfile" \
+    >"$work/appimagetool.log" 2>&1
 }
 
 build_with_runtime() {

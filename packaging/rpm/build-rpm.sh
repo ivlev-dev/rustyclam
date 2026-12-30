@@ -174,7 +174,7 @@ main() {
 
   expected_name="rustyclam-${version}-1.${distro_tag}.${rpm_arch}_${variant}.rpm"
 
-  rpmbuild -bb "$spec_file" \
+  if ! rpmbuild -bb "$spec_file" \
     --target "$rpm_arch" \
     --define "_topdir $topdir" \
     --define "pkgversion $version" \
@@ -184,7 +184,10 @@ main() {
     --define "pkgvariant $variant" \
     --define "_rpmfilename $expected_name" \
     --define "__os_install_post %{nil}" \
-    >/dev/null
+    >"$WORK_DIR/rpmbuild.log" 2>&1; then
+    cat "$WORK_DIR/rpmbuild.log" >&2
+    die "rpmbuild failed"
+  fi
 
   built_rpm="$(find "$topdir/RPMS" -type f -name '*.rpm' -print -quit)"
   [[ -n "$built_rpm" && -f "$built_rpm" ]] || die "rpmbuild did not produce an RPM file"

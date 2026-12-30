@@ -19,6 +19,7 @@ VERSION="$3"
 ARCH="$4"
 VARIANT="$5"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ID="org.rustyclam.RustyClam"
 RUNTIME_VERSION="24.08"
 RUNTIME_REF="org.freedesktop.Platform//${RUNTIME_VERSION}"
@@ -56,6 +57,7 @@ done
 
 command -v flatpak >/dev/null 2>&1 || die "flatpak is required"
 command -v flatpak-builder >/dev/null 2>&1 || die "flatpak-builder is required"
+[ -f "$SCRIPT_DIR/rustyclam.png" ] || die "missing packaged icon: $SCRIPT_DIR/rustyclam.png"
 
 STAGING_DIR="$(cd "$STAGING_DIR" && pwd)"
 mkdir -p "$OUTPUT_DIR"
@@ -96,6 +98,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 mkdir -p "$WORK_DIR/source" "$WORK_DIR/repo" "$WORK_DIR/state" "$WORK_DIR/build"
 cp -a "$STAGING_DIR/." "$WORK_DIR/source/"
+cp "$SCRIPT_DIR/rustyclam.png" "$WORK_DIR/source/rustyclam-icon.png"
 
 cat > "$WORK_DIR/manifest.yaml" <<EOF
 app-id: ${APP_ID}
@@ -124,7 +127,7 @@ modules:
       - rm -f /app/share/applications/rustyclam.desktop
       - sed -i 's/^Exec=.*/Exec=rustyclam/' /app/share/applications/${APP_ID}.desktop
       - sed -i 's/^Icon=.*/Icon=${APP_ID}/' /app/share/applications/${APP_ID}.desktop
-      - install -Dm644 share/icons/hicolor/scalable/apps/rustyclam.svg /app/share/icons/hicolor/scalable/apps/${APP_ID}.svg
+      - install -Dm644 rustyclam-icon.png /app/share/icons/hicolor/256x256/apps/${APP_ID}.png
     sources:
       - type: dir
         path: source

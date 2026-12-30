@@ -179,6 +179,32 @@ fn main() {
         }
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
         println!("cargo:rustc-link-lib=clamav");
+        for (name, files) in [
+            (
+                "clammspack",
+                &[
+                    "libclammspack.so",
+                    "libclammspack.dylib",
+                    "libclammspack.a",
+                    "libclammspack.dll.a",
+                    "clammspack.lib",
+                ][..],
+            ),
+            (
+                "clamunrar",
+                &[
+                    "libclamunrar.so",
+                    "libclamunrar.dylib",
+                    "libclamunrar.a",
+                    "libclamunrar.dll.a",
+                    "clamunrar.lib",
+                ][..],
+            ),
+        ] {
+            if has_library(&lib_dir, files) {
+                println!("cargo:rustc-link-lib={name}");
+            }
+        }
         let freshclam_found = has_library(&lib_dir, FRESHCLAM_LIB_NAMES)
             && has_header(&include_dirs, "libfreshclam.h");
         if freshclam_found {
