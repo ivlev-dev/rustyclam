@@ -1941,8 +1941,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -4420,7 +4418,6 @@ name = "rustyclam-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
- "cc",
  "chrono",
  "gpui",
  "gpui_platform",
@@ -5608,7 +5605,6 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "log",
  "rustix",
  "scoped-tls",
  "smallvec",
