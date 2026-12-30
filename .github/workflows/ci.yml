@@ -72,8 +72,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Install ClamAV
-        run: brew install clamav pkg-config
+      - name: Cache ClamAV macOS SDK
+        id: clamav-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/clamav-sdk
+          key: clamav-macos-1.5.5
+      - name: Download ClamAV macOS SDK
+        if: steps.clamav-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/clamav-sdk"
+          curl -L --fail -o "$HOME/clamav-sdk/clamav.pkg" \
+            https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.macos.universal.pkg
+          xar -xf "$HOME/clamav-sdk/clamav.pkg" -C "$HOME/clamav-sdk"
+          gzip -dc "$HOME/clamav-sdk/clamav-1.5.5.macos.universal-libraries.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
+          gzip -dc "$HOME/clamav-sdk/clamav-1.5.5.macos.universal-programs.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
+          rm -f "$HOME/clamav-sdk/clamav.pkg"
+      - name: Configure ClamAV paths
+        run: |
+          echo "CLAMAV_LIB_DIR=$HOME/clamav-sdk/usr/local/clamav/lib" >> "$GITHUB_ENV"
+          echo "CLAMAV_INCLUDE_DIR=$HOME/clamav-sdk/usr/local/clamav/include" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --locked -p rustyclam-app -p rustyclam-daemon
 
