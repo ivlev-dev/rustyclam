@@ -96,7 +96,7 @@ yay -S rustyclam-bin    # готовый пакет под ваш x86_64 v1-v4 /
 # или вручную:
 git clone https://aur.archlinux.org/rustyclam.git && cd rustyclam && makepkg -si
 ```
-`rustyclam-bin` при сборке определяет микроархитектуру CPU (`v1`…`v4`) или `aarch64`, скачивает соответствующий `rustyclam-<ver>-1-<arch>_<variant>.pkg.tar.zst` из GitHub Releases и проверяет SHA-256.
+`rustyclam-bin` при сборке определяет микроархитектуру CPU (`v1`…`v4`) или `aarch64`, скачивает соответствующий `rustyclam-<ver>-<arch>_<variant>.pkg.tar.zst` из GitHub Releases и проверяет SHA-256.
 После установки: `systemctl --user enable --now rustyclamd` (демон/фоновая защита), при необходимости `sudo systemctl enable --now rustyclam-helper` (fanotify on-access; конфиг `/etc/rustyclam/helper.json`, пример в `/usr/share/rustyclam/helper.json.example`).
 
 **Из исходников / локально:**

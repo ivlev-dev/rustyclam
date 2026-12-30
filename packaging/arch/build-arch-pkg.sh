@@ -17,7 +17,7 @@ Arguments:
   pkgrel       Optional Arch package release (default: 1)
 
 Output:
-  <output_dir>/rustyclam-<version>-<pkgrel>-<arch>_<variant>.pkg.tar.zst
+  <output_dir>/rustyclam-<version>-<arch>_<variant>.pkg.tar.zst
 
 Environment:
   SOURCE_DATE_EPOCH  Reproducible build timestamp
@@ -206,7 +206,7 @@ EOF
     touch -d "@${builddate}" .MTREE
   )
 
-  pkg_name="rustyclam-${version}-${pkgrel}-${arch}_${variant}.pkg.tar.zst"
+  pkg_name="rustyclam-${version}-${arch}_${variant}.pkg.tar.zst"
   pkg_file="$output/$pkg_name"
 
   (

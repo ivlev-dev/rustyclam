@@ -38,10 +38,10 @@ _detect_variant() {
 
 _variant="$(_detect_variant)"
 if [ "${CARCH:-$(uname -m)}" = "aarch64" ]; then
-  _asset="rustyclam-${pkgver}-1-aarch64_arm64.pkg.tar.zst"
+  _asset="rustyclam-${pkgver}-aarch64_arm64.pkg.tar.zst"
   _sha256="@SHA_AARCH64_ARM64@"
 else
-  _asset="rustyclam-${pkgver}-1-x86_64_${_variant}.pkg.tar.zst"
+  _asset="rustyclam-${pkgver}-x86_64_${_variant}.pkg.tar.zst"
   case "$_variant" in
     v1) _sha256="@SHA_X86_64_V1@" ;;
     v2) _sha256="@SHA_X86_64_V2@" ;;

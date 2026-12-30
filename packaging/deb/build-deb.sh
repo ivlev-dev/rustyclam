@@ -16,7 +16,7 @@ Arguments:
   revision     Optional Debian revision (default: 1)
 
 Output:
-  <output_dir>/rustyclam_<version>-<revision>_<deb_arch>_<variant>.deb
+  <output_dir>/rustyclam_<version>[_ubuntu|_debian]_<deb_arch>_<variant>.deb
 
 Environment:
   TMPDIR       Temporary directory root
@@ -150,7 +150,16 @@ main() {
 
   installed_size="$(du -sk "$root/usr" | cut -f1)"
 
-  pkg_name="rustyclam_${version}-${revision}_${deb_arch}_${variant}.deb"
+  local distro_tag=""
+  case "${revision,,}" in
+    *ubuntu*) distro_tag="ubuntu" ;;
+    *debian*) distro_tag="debian" ;;
+  esac
+  if [[ -n "$distro_tag" ]]; then
+    pkg_name="rustyclam_${version}_${distro_tag}_${deb_arch}_${variant}.deb"
+  else
+    pkg_name="rustyclam_${version}_${deb_arch}_${variant}.deb"
+  fi
 
   cat > "$root/DEBIAN/control" <<EOF
 Package: rustyclam

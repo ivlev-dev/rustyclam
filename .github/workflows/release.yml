@@ -367,17 +367,17 @@ jobs:
           mkdir -p "$WORK/assets" "$WORK/src" "$WORK/bin"
 
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "rustyclam-${VERSION}-1-*.pkg.tar.zst" --dir "$WORK/assets"
+            --pattern "rustyclam-${VERSION}-*.pkg.tar.zst" --dir "$WORK/assets"
           for variant in v1 v2 v3 v4; do
-            test -f "$WORK/assets/rustyclam-${VERSION}-1-x86_64_${variant}.pkg.tar.zst"
+            test -f "$WORK/assets/rustyclam-${VERSION}-x86_64_${variant}.pkg.tar.zst"
           done
-          test -f "$WORK/assets/rustyclam-${VERSION}-1-aarch64_arm64.pkg.tar.zst"
+          test -f "$WORK/assets/rustyclam-${VERSION}-aarch64_arm64.pkg.tar.zst"
 
-          sha_v1="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v1.pkg.tar.zst" | awk '{print $1}')"
-          sha_v2="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v2.pkg.tar.zst" | awk '{print $1}')"
-          sha_v3="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v3.pkg.tar.zst" | awk '{print $1}')"
-          sha_v4="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v4.pkg.tar.zst" | awk '{print $1}')"
-          sha_arm="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-aarch64_arm64.pkg.tar.zst" | awk '{print $1}')"
+          sha_v1="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-x86_64_v1.pkg.tar.zst" | awk '{print $1}')"
+          sha_v2="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-x86_64_v2.pkg.tar.zst" | awk '{print $1}')"
+          sha_v3="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-x86_64_v3.pkg.tar.zst" | awk '{print $1}')"
+          sha_v4="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-x86_64_v4.pkg.tar.zst" | awk '{print $1}')"
+          sha_arm="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-aarch64_arm64.pkg.tar.zst" | awk '{print $1}')"
 
           curl -L --fail -o "$WORK/rustyclam-${VERSION}.tar.gz" \
             "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz"

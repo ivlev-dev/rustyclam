@@ -18,7 +18,7 @@ Arguments:
                /etc/os-release when omitted.
 
 Output:
-  <output_dir>/rustyclam-<version>-1.<distro_tag>.<rpm_arch>_<variant>.rpm
+  <output_dir>/rustyclam-<version>.<distro_tag>.<rpm_arch>_<variant>.rpm
 
 Environment:
   DISTRO_TAG   Default for the optional distro_tag argument
@@ -172,7 +172,7 @@ main() {
   source_tar="$topdir/SOURCES/rustyclam-staging.tar.gz"
   tar -C "$staging" -czf "$source_tar" .
 
-  expected_name="rustyclam-${version}-1.${distro_tag}.${rpm_arch}_${variant}.rpm"
+  expected_name="rustyclam-${version}.${distro_tag}.${rpm_arch}_${variant}.rpm"
 
   if ! rpmbuild -bb "$spec_file" \
     --target "$rpm_arch" \
