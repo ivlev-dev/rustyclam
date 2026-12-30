@@ -20,7 +20,8 @@ pub use paths::{
 };
 pub use quarantine::Quarantine;
 pub use scanner::{
-    ScanRequest, collect_files, new_scan_id, scan, scan_with_engine, scan_with_engine_parallel,
+    ScanRequest, collect_files, collect_files_cancellable, new_scan_id, scan,
+    scan_with_engine, scan_with_engine_parallel,
 };
 pub use settings::SettingsStore;
 pub use types::*;

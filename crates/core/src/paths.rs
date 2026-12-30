@@ -52,6 +52,10 @@ impl AppPaths {
         self.runtime_dir.join("daemon.sock")
     }
 
+    pub fn ui_socket_path(&self) -> PathBuf {
+        self.runtime_dir.join("ui.sock")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.config_dir)?;
         std::fs::create_dir_all(&self.data_dir)?;
@@ -150,6 +154,7 @@ mod tests {
         assert_eq!(paths.history_file(), root.join("data/history.json"));
         assert_eq!(paths.quarantine_dir(), root.join("data/quarantine"));
         assert_eq!(paths.socket_path(), root.join("run/daemon.sock"));
+        assert_eq!(paths.ui_socket_path(), root.join("run/ui.sock"));
     }
 
     #[test]

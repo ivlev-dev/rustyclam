@@ -34,10 +34,25 @@ fn is_excluded(path: &Path, config: &ScanConfig) -> bool {
 }
 
 pub fn collect_files(targets: &[PathBuf], config: &ScanConfig) -> Vec<PathBuf> {
+    collect_files_cancellable(targets, config, None)
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+pub fn collect_files_cancellable(
+    targets: &[PathBuf],
+    config: &ScanConfig,
+    cancel: Option<&AtomicBool>,
+) -> Vec<PathBuf> {
     let max_bytes = config.max_file_size_mb.saturating_mul(1024 * 1024);
     let mut files = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for target in targets {
+        if is_cancelled(cancel) {
+            break;
+        }
         if is_excluded(target, config) {
             continue;
         }
@@ -74,6 +89,9 @@ pub fn collect_files(targets: &[PathBuf], config: &ScanConfig) -> Vec<PathBuf> {
                 true
             });
         for entry in walker.flatten() {
+            if is_cancelled(cancel) {
+                return files;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -129,7 +147,7 @@ where
     });
     let info = engine.info().clone();
 
-    let files = collect_files(targets, config);
+    let files = collect_files_cancellable(targets, config, Some(cancel));
     let total = files.len() as u64;
     on_event(ScanEvent::Started {
         total_files: total,
@@ -147,7 +165,7 @@ where
             cancelled = true;
             break;
         }
-        match engine.scan_file(path) {
+        match engine.scan_file_with_config(path, config) {
             Ok(result) => {
                 files_scanned += 1;
                 bytes_scanned = bytes_scanned.saturating_add(result.scanned_bytes);
@@ -178,6 +196,12 @@ where
         });
     }
 
+    if !cancelled
+        && cancel.load(Ordering::Relaxed)
+        && (total == 0 || files_scanned + errors < total)
+    {
+        cancelled = true;
+    }
     let finished_at = Utc::now();
     let status = if cancelled {
         ScanStatus::Cancelled
@@ -229,7 +253,7 @@ where
         targets: targets.to_vec(),
     });
     let info = engine.info().clone();
-    let files = collect_files(targets, config);
+    let files = collect_files_cancellable(targets, config, Some(cancel));
     let total = files.len() as u64;
     on_event(ScanEvent::Started {
         total_files: total,
@@ -267,7 +291,7 @@ where
                             let Some(path) = files.get(index) else {
                                 break;
                             };
-                            match engine.scan_file(path) {
+                            match engine.scan_file_with_config(path, config) {
                                 Ok(result) => {
                                     files_scanned.fetch_add(1, Ordering::Relaxed);
                                     bytes_scanned.fetch_add(result.scanned_bytes, Ordering::Relaxed);
@@ -328,6 +352,8 @@ where
         detections.sort_by(|a, b| a.path.cmp(&b.path));
         let processed = files_scanned_count + errors_count;
         cancelled = cancel.load(Ordering::Relaxed) && processed < total;
+    } else if cancel.load(Ordering::Relaxed) {
+        cancelled = true;
     }
 
     let finished_at = Utc::now();

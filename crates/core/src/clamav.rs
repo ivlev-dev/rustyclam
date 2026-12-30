@@ -387,11 +387,22 @@ impl ClamEngine {
     }
 
     pub fn scan_file(&self, path: &Path) -> Result<FileScanResult> {
+        self.scan_file_with_options(path, self.scan_options)
+    }
+
+    pub fn scan_file_with_config(&self, path: &Path, config: &ScanConfig) -> Result<FileScanResult> {
+        self.scan_file_with_options(path, build_scan_options(&config.sanitized()))
+    }
+
+    fn scan_file_with_options(
+        &self,
+        path: &Path,
+        mut options: sys::cl_scan_options,
+    ) -> Result<FileScanResult> {
         let c_path = path_to_cstring(path)?;
         let mut verdict: sys::cl_verdict_t = sys::CL_VERDICT_NOTHING_FOUND;
         let mut alert: *const c_char = std::ptr::null();
         let mut scanned: u64 = 0;
-        let mut options = self.scan_options;
         let ret = unsafe {
             sys::cl_scanfile_ex(
                 c_path.as_ptr(),
