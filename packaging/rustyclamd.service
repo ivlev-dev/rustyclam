@@ -1,8 +1,7 @@
 [Unit]
 Description=RustyClam antivirus daemon (real-time protection)
 Documentation=https://github.com/example/rustyclam
-PartOf=graphical-session.target
-After=graphical-session.target
+After=default.target
 
 [Service]
 Type=simple
@@ -12,4 +11,4 @@ RestartSec=2
 Nice=5
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target
