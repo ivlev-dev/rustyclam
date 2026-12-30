@@ -29,6 +29,8 @@ pub struct DaemonConfig {
     pub scan: ScanConfig,
     pub realtime_protection: bool,
     pub language: Language,
+    pub scan_threads: u32,
+    pub realtime_threads: u32,
 }
 
 impl DaemonConfig {
@@ -38,14 +40,13 @@ impl DaemonConfig {
             scan: ScanConfig::from(&settings.scan),
             realtime_protection: settings.realtime_protection,
             language: settings.language,
+            scan_threads: settings.scan_threads.clamp(1, 32),
+            realtime_threads: settings.realtime_threads.clamp(1, 16),
         }
     }
 
     pub fn engine_differs(&self, other: &DaemonConfig) -> bool {
         self.database_path != other.database_path
-            || self.scan.max_file_size_mb != other.scan.max_file_size_mb
-            || self.scan.max_file_count != other.scan.max_file_count
-            || self.scan.max_recursion != other.scan.max_recursion
     }
 }
 
@@ -87,7 +88,7 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustyclam_core::{Detection, ScanStatus};
+    use rustyclam_core::{AppSettings, Detection, ScanStatus};
 
     #[test]
     fn request_roundtrip() {
@@ -179,24 +180,42 @@ mod tests {
     }
 
     #[test]
-    fn config_engine_differs_only_for_engine_settings() {
+    fn from_settings_copies_threads_and_clamps() {
+        let mut settings = AppSettings::default();
+        settings.scan_threads = 6;
+        settings.realtime_threads = 3;
+        let config = DaemonConfig::from_settings(&settings, PathBuf::from("/var/lib/clamav"));
+        assert_eq!(config.scan_threads, 6);
+        assert_eq!(config.realtime_threads, 3);
+
+        settings.scan_threads = 0;
+        settings.realtime_threads = 999;
+        let config = DaemonConfig::from_settings(&settings, PathBuf::from("/var/lib/clamav"));
+        assert_eq!(config.scan_threads, 1);
+        assert_eq!(config.realtime_threads, 16);
+    }
+
+    #[test]
+    fn config_engine_differs_only_for_database_path() {
         let base = DaemonConfig {
             database_path: PathBuf::from("/var/lib/clamav"),
             scan: ScanConfig::default(),
             realtime_protection: true,
             language: Language::Ru,
+            scan_threads: 4,
+            realtime_threads: 2,
         };
         let mut other = base.clone();
         other.realtime_protection = false;
         other.language = Language::En;
+        other.scan_threads = 8;
+        other.realtime_threads = 4;
         other.scan.scan_archives = !other.scan.scan_archives;
         other.scan.heuristic = !other.scan.heuristic;
         other.scan.follow_symlinks = !other.scan.follow_symlinks;
+        other.scan.max_file_size_mb += 1;
         other.scan.exclude_paths.push(PathBuf::from("/tmp/skip"));
         assert!(!base.engine_differs(&other));
-
-        other.scan.max_file_size_mb += 1;
-        assert!(base.engine_differs(&other));
 
         let mut third = base.clone();
         third.database_path = PathBuf::from("/tmp/db");

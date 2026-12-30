@@ -305,13 +305,11 @@ impl ClamEngine {
             scan_options: build_scan_options(&config),
         };
 
-        let max_file_size = config.max_file_size_mb.saturating_mul(1024 * 1024);
-        let max_scan_size = max_file_size.saturating_mul(4);
-        let to_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-        set_num(engine.raw, sys::CL_ENGINE_MAX_FILESIZE, to_i64(max_file_size))?;
-        set_num(engine.raw, sys::CL_ENGINE_MAX_SCANSIZE, to_i64(max_scan_size))?;
-        set_num(engine.raw, sys::CL_ENGINE_MAX_RECURSION, to_i64(config.max_recursion))?;
-        set_num(engine.raw, sys::CL_ENGINE_MAX_FILES, to_i64(config.max_file_count))?;
+        const GIB: i64 = 1024 * 1024 * 1024;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_FILESIZE, 4 * GIB)?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_SCANSIZE, 8 * GIB)?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_RECURSION, 16)?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_FILES, 10_000)?;
         set_num(engine.raw, sys::CL_ENGINE_MAX_SCANTIME, 120_000)?;
 
         let mut signo: c_uint = 0;

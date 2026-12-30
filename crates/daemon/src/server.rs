@@ -85,7 +85,7 @@ struct SharedState {
     paths: AppPaths,
     socket_path: PathBuf,
     config: Mutex<DaemonConfig>,
-    engine: Mutex<Option<ClamEngine>>,
+    engine: Mutex<Option<Arc<ClamEngine>>>,
     engine_status: Mutex<EngineStatusWire>,
     subscribers: Mutex<Vec<Sender<ServerMessage>>>,
     current_scan: Mutex<Option<ActiveScan>>,
@@ -93,6 +93,8 @@ struct SharedState {
     watch: Mutex<Option<RecommendedWatcher>>,
     watch_paths: Vec<PathBuf>,
     watch_tx: std::sync::mpsc::SyncSender<PathBuf>,
+    realtime_tx: Mutex<Option<async_channel::Sender<PathBuf>>>,
+    processed: Mutex<HashMap<PathBuf, Instant>>,
     notify: bool,
     stop: Arc<AtomicBool>,
     connections: AtomicUsize,
@@ -193,11 +195,25 @@ fn notify_quarantine_failed(language: Language, name: String) {
     spawn_notification(body);
 }
 
-fn process_realtime_file(
-    state: &Arc<SharedState>,
-    path: &Path,
-    processed: &mut HashMap<PathBuf, Instant>,
-) {
+fn start_realtime_pool(state: &Arc<SharedState>) {
+    let workers = lock_mutex(&state.config).realtime_threads.clamp(1, 16) as usize;
+    let (tx, rx) = async_channel::unbounded::<PathBuf>();
+    *lock_mutex(&state.realtime_tx) = Some(tx);
+    for _ in 0..workers {
+        let state = state.clone();
+        let rx = rx.clone();
+        std::thread::spawn(move || {
+            while let Ok(path) = rx.recv_blocking() {
+                if state.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                process_realtime_file(&state, &path);
+            }
+        });
+    }
+}
+
+fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
     let config = {
         let guard = lock_mutex(&state.config);
         guard.clone()
@@ -231,22 +247,34 @@ fn process_realtime_file(
     if size == 0 || size > max_bytes {
         return;
     }
-    let now = Instant::now();
-    if let Some(last) = processed.get(path)
-        && now.saturating_duration_since(*last) < Duration::from_secs(5)
-    {
+    let engine = {
+        let guard = lock_mutex(&state.engine);
+        guard.clone()
+    };
+    let Some(engine) = engine else {
         return;
+    };
+    let now = Instant::now();
+    {
+        let mut processed = lock_mutex(&state.processed);
+        if let Some(last) = processed.get(path)
+            && now.saturating_duration_since(*last) < Duration::from_secs(5)
+        {
+            return;
+        }
+        processed.insert(path.to_path_buf(), now);
+        if processed.len() > 4096 {
+            processed.retain(|_, timestamp| {
+                now.saturating_duration_since(*timestamp) < Duration::from_secs(5)
+            });
+        }
     }
     let scan_result = {
-        let guard = lock_mutex(&state.engine);
-        guard
-            .as_ref()
-            .map(|engine| engine.scan_file_with_config(path, &config.scan))
+        let Ok(_thread_ref) = engine.thread_ref() else {
+            return;
+        };
+        engine.scan_file_with_config(path, &config.scan)
     };
-    let Some(scan_result) = scan_result else {
-        return;
-    };
-    processed.insert(path.to_path_buf(), Instant::now());
     let Ok(result) = scan_result else {
         return;
     };
@@ -296,7 +324,6 @@ fn process_realtime_file(
 
 fn debounce_loop(state: Arc<SharedState>, rx: Receiver<PathBuf>) {
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut processed: HashMap<PathBuf, Instant> = HashMap::new();
     while !state.stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(path) => {
@@ -317,13 +344,16 @@ fn debounce_loop(state: Arc<SharedState>, rx: Receiver<PathBuf>) {
             .filter(|(_, deadline)| **deadline <= now)
             .map(|(path, _)| path.clone())
             .collect();
-        for path in due {
-            pending.remove(&path);
-            process_realtime_file(&state, &path, &mut processed);
+        if due.is_empty() {
+            continue;
         }
-        processed.retain(|_, timestamp| {
-            now.saturating_duration_since(*timestamp) < Duration::from_secs(5)
-        });
+        let sender = { lock_mutex(&state.realtime_tx).clone() };
+        if let Some(sender) = sender {
+            for path in due {
+                pending.remove(&path);
+                let _ = sender.try_send(path);
+            }
+        }
     }
 }
 
@@ -390,7 +420,7 @@ fn load_engine(state: &Arc<SharedState>) {
                     let mut engine_guard = lock_mutex(&state.engine);
                     let mut status_guard = lock_mutex(&state.engine_status);
                     if state.engine_generation.load(Ordering::SeqCst) == generation {
-                        *engine_guard = Some(engine);
+                        *engine_guard = Some(Arc::new(engine));
                         *status_guard = EngineStatusWire::Ready { info: info.clone() };
                         true
                     } else {
@@ -509,45 +539,40 @@ fn handle_scan(
     let mut last_progress = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    {
-        let engine_guard = lock_mutex(&state.engine);
-        match engine_guard.as_ref() {
-            Some(engine) => {
-                let workers = std::thread::available_parallelism()
-                    .map(|value| value.get())
-                    .unwrap_or(1)
-                    .clamp(1, 8);
-                scan_with_engine_parallel(
-                    engine,
-                    &targets,
-                    &config,
-                    &cancel,
-                    workers,
-                    &mut |event| {
-                        if write_failed {
+    let engine = { lock_mutex(&state.engine).clone() };
+    match engine {
+        Some(engine) => {
+            let workers = lock_mutex(&state.config).scan_threads.clamp(1, 32) as usize;
+            scan_with_engine_parallel(
+                &engine,
+                &targets,
+                &config,
+                &cancel,
+                workers,
+                &mut |event| {
+                    if write_failed {
+                        return;
+                    }
+                    if matches!(event, ScanEvent::Progress { .. }) {
+                        if last_progress.elapsed() < Duration::from_millis(100) {
                             return;
                         }
-                        if matches!(event, ScanEvent::Progress { .. }) {
-                            if last_progress.elapsed() < Duration::from_millis(100) {
-                                return;
-                            }
-                            last_progress = Instant::now();
-                        }
-                        if send_message(writer, &ServerMessage::Scan { event }).is_err() {
-                            write_failed = true;
-                            cancel.store(true, Ordering::SeqCst);
-                        }
-                    },
-                );
-            }
-            None => {
-                let _ = send_message(
-                    writer,
-                    &ServerMessage::Error {
-                        message: String::from("engine is not ready"),
-                    },
-                );
-            }
+                        last_progress = Instant::now();
+                    }
+                    if send_message(writer, &ServerMessage::Scan { event }).is_err() {
+                        write_failed = true;
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                },
+            );
+        }
+        None => {
+            let _ = send_message(
+                writer,
+                &ServerMessage::Error {
+                    message: String::from("engine is not ready"),
+                },
+            );
         }
     }
 }
@@ -611,16 +636,20 @@ fn handle_update(state: &Arc<SharedState>, writer: &mut UnixStream) {
 fn handle_set_config(state: &Arc<SharedState>, writer: &mut UnixStream, new_config: DaemonConfig) {
     let mut new_config = new_config;
     new_config.scan = new_config.scan.sanitized();
-    let (engine_changed, realtime_changed) = {
+    let (engine_changed, realtime_changed, pool_changed) = {
         let mut guard = lock_mutex(&state.config);
         let old = std::mem::replace(&mut *guard, new_config.clone());
         (
             old.engine_differs(&new_config),
             old.realtime_protection != new_config.realtime_protection,
+            old.realtime_threads != new_config.realtime_threads,
         )
     };
     if realtime_changed {
         apply_watcher(state);
+    }
+    if pool_changed {
+        start_realtime_pool(state);
     }
     if engine_changed {
         let state = state.clone();
@@ -776,6 +805,8 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
         watch: Mutex::new(None),
         watch_paths,
         watch_tx,
+        realtime_tx: Mutex::new(None),
+        processed: Mutex::new(HashMap::new()),
         notify,
         stop: stop.clone(),
         connections: AtomicUsize::new(0),
@@ -784,6 +815,7 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
         updating: AtomicBool::new(false),
     });
     apply_watcher(&state);
+    start_realtime_pool(&state);
     {
         let state = state.clone();
         std::thread::spawn(move || accept_loop(listener, state));
@@ -864,6 +896,8 @@ mod tests {
             scan: ScanConfig::default(),
             realtime_protection,
             language: Language::Ru,
+            scan_threads: 4,
+            realtime_threads: 2,
         }
     }
 

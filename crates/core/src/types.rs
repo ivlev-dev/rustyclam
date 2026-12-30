@@ -192,6 +192,17 @@ impl From<&ScanSettings> for ScanConfig {
     }
 }
 
+pub fn max_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|value| value.get() as u32)
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
+
+pub fn default_scan_threads() -> u32 {
+    max_threads().clamp(1, 8)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -200,6 +211,8 @@ pub struct AppSettings {
     pub notifications: bool,
     pub realtime_protection: bool,
     pub autostart: bool,
+    pub scan_threads: u32,
+    pub realtime_threads: u32,
     pub scan: ScanSettings,
     pub database_path: Option<PathBuf>,
 }
@@ -212,6 +225,8 @@ impl Default for AppSettings {
             notifications: true,
             realtime_protection: true,
             autostart: true,
+            scan_threads: default_scan_threads(),
+            realtime_threads: 2,
             scan: ScanSettings::default(),
             database_path: None,
         }

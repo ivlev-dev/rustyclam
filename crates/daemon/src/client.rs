@@ -112,6 +112,8 @@ mod tests {
                 scan: ScanConfig::default(),
                 realtime_protection: true,
                 language: rustyclam_core::Language::Ru,
+                scan_threads: 4,
+                realtime_threads: 2,
             },
         };
         let payload = serde_json::to_string(&request).unwrap();
