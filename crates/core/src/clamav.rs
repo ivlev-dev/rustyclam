@@ -1,0 +1,593 @@
+#![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
+
+use crate::error::{CoreError, Result};
+use crate::types::{EngineInfo, ScanConfig};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::path::Path;
+use std::sync::Once;
+
+pub mod sys {
+    use super::*;
+
+    pub type cl_error_t = c_int;
+    pub type cl_verdict_t = c_int;
+
+    pub const CL_SUCCESS: cl_error_t = 0;
+    pub const CL_CLEAN: cl_error_t = 0;
+    pub const CL_VIRUS: cl_error_t = 1;
+
+    pub const CL_VERDICT_NOTHING_FOUND: cl_verdict_t = 0;
+    pub const CL_VERDICT_TRUSTED: cl_verdict_t = 1;
+    pub const CL_VERDICT_STRONG_INDICATOR: cl_verdict_t = 2;
+    pub const CL_VERDICT_POTENTIALLY_UNWANTED: cl_verdict_t = 3;
+
+    pub const CL_INIT_DEFAULT: c_uint = 0;
+
+    pub const CL_DB_PHISHING: c_uint = 0x2;
+    pub const CL_DB_PHISHING_URLS: c_uint = 0x8;
+    pub const CL_DB_BYTECODE: c_uint = 0x2000;
+    pub const CL_DB_STDOPT: c_uint = CL_DB_PHISHING | CL_DB_PHISHING_URLS | CL_DB_BYTECODE;
+
+    pub const CL_COUNTSIGS_ALL: c_uint = 0x3;
+
+    pub const CL_ENGINE_MAX_SCANSIZE: c_int = 0;
+    pub const CL_ENGINE_MAX_FILESIZE: c_int = 1;
+    pub const CL_ENGINE_MAX_RECURSION: c_int = 2;
+    pub const CL_ENGINE_MAX_FILES: c_int = 3;
+    pub const CL_ENGINE_DB_VERSION: c_int = 8;
+    pub const CL_ENGINE_DB_TIME: c_int = 9;
+    pub const CL_ENGINE_MAX_SCANTIME: c_int = 31;
+
+    pub const CL_SCAN_GENERAL_ALLMATCHES: u32 = 0x1;
+    pub const CL_SCAN_GENERAL_HEURISTICS: u32 = 0x4;
+
+    pub const CL_SCAN_PARSE_ARCHIVE: u32 = 0x1;
+    pub const CL_SCAN_PARSE_ELF: u32 = 0x2;
+    pub const CL_SCAN_PARSE_PDF: u32 = 0x4;
+    pub const CL_SCAN_PARSE_SWF: u32 = 0x8;
+    pub const CL_SCAN_PARSE_HWP3: u32 = 0x10;
+    pub const CL_SCAN_PARSE_XMLDOCS: u32 = 0x20;
+    pub const CL_SCAN_PARSE_MAIL: u32 = 0x40;
+    pub const CL_SCAN_PARSE_OLE2: u32 = 0x80;
+    pub const CL_SCAN_PARSE_HTML: u32 = 0x100;
+    pub const CL_SCAN_PARSE_PE: u32 = 0x200;
+    pub const CL_SCAN_PARSE_ONENOTE: u32 = 0x400;
+    pub const CL_SCAN_PARSE_IMAGE: u32 = 0x800;
+
+    pub const CL_SCAN_HEURISTIC_BROKEN: u32 = 0x2;
+    pub const CL_SCAN_HEURISTIC_EXCEEDS_MAX: u32 = 0x4;
+    pub const CL_SCAN_HEURISTIC_PHISHING_SSL_MISMATCH: u32 = 0x8;
+    pub const CL_SCAN_HEURISTIC_PHISHING_CLOAK: u32 = 0x10;
+    pub const CL_SCAN_HEURISTIC_MACROS: u32 = 0x20;
+    pub const CL_SCAN_HEURISTIC_ENCRYPTED_ARCHIVE: u32 = 0x40;
+    pub const CL_SCAN_HEURISTIC_ENCRYPTED_DOC: u32 = 0x80;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct cl_scan_options {
+        pub general: u32,
+        pub parse: u32,
+        pub heuristic: u32,
+        pub mail: u32,
+        pub dev: u32,
+    }
+
+    #[repr(C)]
+    pub struct cl_engine {
+        _private: [u8; 0],
+    }
+
+    pub type clcb_progress = Option<
+        unsafe extern "C" fn(
+            total_items: usize,
+            now_completed: usize,
+            context: *mut c_void,
+        ) -> cl_error_t,
+    >;
+
+    unsafe extern "C" {
+        pub fn cl_init(initoptions: c_uint) -> cl_error_t;
+        pub fn cl_retver() -> *const c_char;
+        pub fn cl_strerror(clerror: cl_error_t) -> *const c_char;
+        pub fn cl_engine_new() -> *mut cl_engine;
+        pub fn cl_engine_free(engine: *mut cl_engine) -> cl_error_t;
+        pub fn cl_engine_addref(engine: *mut cl_engine) -> cl_error_t;
+        pub fn cl_engine_compile(engine: *mut cl_engine) -> cl_error_t;
+        pub fn cl_engine_set_num(engine: *mut cl_engine, field: c_int, num: i64) -> cl_error_t;
+        pub fn cl_engine_get_num(engine: *const cl_engine, field: c_int, err: *mut c_int) -> i64;
+        pub fn cl_set_clcb_msg(
+            callback: Option<
+                unsafe extern "C" fn(
+                    severity: c_int,
+                    fullmsg: *const c_char,
+                    msg: *const c_char,
+                    context: *mut c_void,
+                ),
+            >,
+        );
+        pub fn cl_engine_set_clcb_sigload_progress(
+            engine: *mut cl_engine,
+            callback: clcb_progress,
+            context: *mut c_void,
+        );
+        pub fn cl_engine_set_clcb_engine_compile_progress(
+            engine: *mut cl_engine,
+            callback: clcb_progress,
+            context: *mut c_void,
+        );
+        pub fn cl_load(
+            path: *const c_char,
+            engine: *mut cl_engine,
+            signo: *mut c_uint,
+            dboptions: c_uint,
+        ) -> cl_error_t;
+        pub fn cl_countsigs(path: *const c_char, countoptions: c_uint, sigs: *mut c_uint) -> cl_error_t;
+        pub fn cl_scanfile_ex(
+            filename: *const c_char,
+            verdict_out: *mut cl_verdict_t,
+            last_alert_out: *mut *const c_char,
+            scanned_out: *mut u64,
+            engine: *const cl_engine,
+            scanoptions: *mut cl_scan_options,
+            context: *mut c_void,
+            hash_hint: *const c_char,
+            hash_out: *mut *mut c_char,
+            hash_alg: *const c_char,
+            file_type_hint: *const c_char,
+            file_type_out: *mut *mut c_char,
+        ) -> cl_error_t;
+    }
+}
+
+static CLAMAV_INIT: Once = Once::new();
+
+unsafe extern "C" fn ignore_log_message(
+    _severity: c_int,
+    _fullmsg: *const c_char,
+    _msg: *const c_char,
+    _context: *mut c_void,
+) {
+}
+
+fn ensure_initialized() {
+    CLAMAV_INIT.call_once(|| {
+        unsafe {
+            sys::cl_set_clcb_msg(Some(ignore_log_message));
+            sys::cl_init(sys::CL_INIT_DEFAULT);
+        }
+    });
+}
+
+fn error_text(code: sys::cl_error_t) -> String {
+    unsafe {
+        let ptr = sys::cl_strerror(code);
+        if ptr.is_null() {
+            format!("code {code}")
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| CoreError::ClamAv(format!("путь содержит NUL: {}", path.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        CString::new(path.to_string_lossy().into_owned())
+            .map_err(|_| CoreError::ClamAv(format!("путь содержит NUL: {}", path.display())))
+    }
+}
+
+pub fn library_version() -> String {
+    unsafe {
+        let ptr = sys::cl_retver();
+        if ptr.is_null() {
+            String::from("unknown")
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+pub fn count_signatures(database_path: &Path) -> Result<u64> {
+    let c_path = path_to_cstring(database_path)?;
+    let mut sigs: c_uint = 0;
+    let ret = unsafe { sys::cl_countsigs(c_path.as_ptr(), sys::CL_COUNTSIGS_ALL, &mut sigs) };
+    if ret != sys::CL_SUCCESS {
+        return Err(CoreError::ClamAv(error_text(ret)));
+    }
+    Ok(u64::from(sigs))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileScanResult {
+    pub infected: bool,
+    pub signature: Option<String>,
+    pub scanned_bytes: u64,
+}
+
+struct ProgressContext<'a> {
+    progress: &'a mut dyn FnMut(f32),
+    start: f32,
+    span: f32,
+}
+
+unsafe extern "C" fn on_engine_progress(
+    total_items: usize,
+    now_completed: usize,
+    context: *mut c_void,
+) -> sys::cl_error_t {
+    if context.is_null() {
+        return sys::CL_SUCCESS;
+    }
+    let context = unsafe { &mut *(context as *mut ProgressContext<'_>) };
+    let fraction = if total_items == 0 {
+        0.0
+    } else {
+        (now_completed as f32 / total_items as f32).clamp(0.0, 1.0)
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (context.progress)(context.start + fraction * context.span);
+    }));
+    sys::CL_SUCCESS
+}
+
+pub struct ClamEngine {
+    raw: *mut sys::cl_engine,
+    info: EngineInfo,
+    scan_options: sys::cl_scan_options,
+}
+
+unsafe impl Send for ClamEngine {}
+
+unsafe impl Sync for ClamEngine {}
+
+pub struct ThreadRef<'a> {
+    engine: &'a ClamEngine,
+}
+
+impl Drop for ThreadRef<'_> {
+    fn drop(&mut self) {
+        if !self.engine.raw.is_null() {
+            unsafe {
+                sys::cl_engine_free(self.engine.raw);
+            }
+        }
+    }
+}
+
+impl ClamEngine {
+    pub fn thread_ref(&self) -> Result<ThreadRef<'_>> {
+        let ret = unsafe { sys::cl_engine_addref(self.raw) };
+        if ret != sys::CL_SUCCESS {
+            return Err(CoreError::ClamAv(error_text(ret)));
+        }
+        Ok(ThreadRef { engine: self })
+    }
+
+    pub fn load(database_path: &Path, config: &ScanConfig) -> Result<Self> {
+        Self::load_with_progress(database_path, config, &mut |_| {})
+    }
+
+    pub fn load_with_progress(
+        database_path: &Path,
+        config: &ScanConfig,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Self> {
+        ensure_initialized();
+        let config = config.sanitized();
+        if !database_path.exists() {
+            return Err(CoreError::ClamAv(format!(
+                "каталог баз данных не найден: {}",
+                database_path.display()
+            )));
+        }
+        let c_path = path_to_cstring(database_path)?;
+        let raw = unsafe { sys::cl_engine_new() };
+        if raw.is_null() {
+            return Err(CoreError::ClamAv("cl_engine_new вернул NULL".to_string()));
+        }
+
+        let engine = ClamEngine {
+            raw,
+            info: EngineInfo {
+                clamav_version: library_version(),
+                database_version: String::new(),
+                signatures: 0,
+                database_path: database_path.to_path_buf(),
+                databases_loaded: false,
+            },
+            scan_options: build_scan_options(&config),
+        };
+
+        let max_file_size = config.max_file_size_mb.saturating_mul(1024 * 1024);
+        let max_scan_size = max_file_size.saturating_mul(4);
+        let to_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        set_num(engine.raw, sys::CL_ENGINE_MAX_FILESIZE, to_i64(max_file_size))?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_SCANSIZE, to_i64(max_scan_size))?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_RECURSION, to_i64(config.max_recursion))?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_FILES, to_i64(config.max_file_count))?;
+        set_num(engine.raw, sys::CL_ENGINE_MAX_SCANTIME, 120_000)?;
+
+        let mut signo: c_uint = 0;
+        let load_ret = {
+            let mut context = ProgressContext {
+                progress,
+                start: 0.0,
+                span: 0.85,
+            };
+            unsafe {
+                sys::cl_engine_set_clcb_sigload_progress(
+                    engine.raw,
+                    Some(on_engine_progress),
+                    (&mut context as *mut ProgressContext<'_>).cast(),
+                );
+            }
+            let ret = unsafe { sys::cl_load(c_path.as_ptr(), engine.raw, &mut signo, sys::CL_DB_STDOPT) };
+            unsafe {
+                sys::cl_engine_set_clcb_sigload_progress(engine.raw, None, std::ptr::null_mut());
+            }
+            ret
+        };
+        if load_ret != sys::CL_SUCCESS || signo == 0 {
+            return Err(CoreError::ClamAv(format!(
+                "не удалось загрузить базы: {}",
+                error_text(load_ret)
+            )));
+        }
+
+        let compile_ret = {
+            let mut context = ProgressContext {
+                progress,
+                start: 0.85,
+                span: 0.15,
+            };
+            unsafe {
+                sys::cl_engine_set_clcb_engine_compile_progress(
+                    engine.raw,
+                    Some(on_engine_progress),
+                    (&mut context as *mut ProgressContext<'_>).cast(),
+                );
+            }
+            let ret = unsafe { sys::cl_engine_compile(engine.raw) };
+            unsafe {
+                sys::cl_engine_set_clcb_engine_compile_progress(engine.raw, None, std::ptr::null_mut());
+            }
+            ret
+        };
+        if compile_ret != sys::CL_SUCCESS {
+            return Err(CoreError::ClamAv(format!(
+                "не удалось скомпилировать базы: {}",
+                error_text(compile_ret)
+            )));
+        }
+
+        let mut err: c_int = 0;
+        let db_version = unsafe { sys::cl_engine_get_num(engine.raw, sys::CL_ENGINE_DB_VERSION, &mut err) };
+        let db_time = unsafe { sys::cl_engine_get_num(engine.raw, sys::CL_ENGINE_DB_TIME, &mut err) };
+
+        let mut engine = engine;
+        engine.info.signatures = u64::from(signo);
+        engine.info.databases_loaded = true;
+        engine.info.database_version = if db_version > 0 {
+            format!("{db_version} ({})", format_timestamp(db_time))
+        } else {
+            format!("{} сигнатур", signo)
+        };
+        Ok(engine)
+    }
+
+    pub fn info(&self) -> &EngineInfo {
+        &self.info
+    }
+
+    pub fn scan_file(&self, path: &Path) -> Result<FileScanResult> {
+        let c_path = path_to_cstring(path)?;
+        let mut verdict: sys::cl_verdict_t = sys::CL_VERDICT_NOTHING_FOUND;
+        let mut alert: *const c_char = std::ptr::null();
+        let mut scanned: u64 = 0;
+        let mut options = self.scan_options;
+        let ret = unsafe {
+            sys::cl_scanfile_ex(
+                c_path.as_ptr(),
+                &mut verdict,
+                &mut alert,
+                &mut scanned,
+                self.raw,
+                &mut options as *mut sys::cl_scan_options,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+
+        let infected = ret == sys::CL_VIRUS
+            || matches!(
+                verdict,
+                sys::CL_VERDICT_STRONG_INDICATOR | sys::CL_VERDICT_POTENTIALLY_UNWANTED
+            );
+
+        if infected {
+            let signature = if alert.is_null() {
+                String::from("Unknown")
+            } else {
+                unsafe { CStr::from_ptr(alert) }.to_string_lossy().into_owned()
+            };
+            return Ok(FileScanResult {
+                infected: true,
+                signature: Some(signature),
+                scanned_bytes: scanned,
+            });
+        }
+
+        if ret != sys::CL_SUCCESS {
+            return Err(CoreError::ClamAv(error_text(ret)));
+        }
+
+        Ok(FileScanResult {
+            infected: false,
+            signature: None,
+            scanned_bytes: scanned,
+        })
+    }
+}
+
+impl Drop for ClamEngine {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                sys::cl_engine_free(self.raw);
+            }
+        }
+    }
+}
+
+fn set_num(engine: *mut sys::cl_engine, field: c_int, value: i64) -> Result<()> {
+    let ret = unsafe { sys::cl_engine_set_num(engine, field, value) };
+    if ret != sys::CL_SUCCESS {
+        return Err(CoreError::ClamAv(error_text(ret)));
+    }
+    Ok(())
+}
+
+fn format_timestamp(seconds: i64) -> String {
+    if seconds <= 0 {
+        return String::from("неизвестно");
+    }
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|dt| dt.format("%d.%m.%Y").to_string())
+        .unwrap_or_else(|| seconds.to_string())
+}
+
+fn build_scan_options(config: &ScanConfig) -> sys::cl_scan_options {
+    let mut options = sys::cl_scan_options::default();
+    options.parse = sys::CL_SCAN_PARSE_ELF
+        | sys::CL_SCAN_PARSE_PDF
+        | sys::CL_SCAN_PARSE_SWF
+        | sys::CL_SCAN_PARSE_HWP3
+        | sys::CL_SCAN_PARSE_XMLDOCS
+        | sys::CL_SCAN_PARSE_MAIL
+        | sys::CL_SCAN_PARSE_OLE2
+        | sys::CL_SCAN_PARSE_HTML
+        | sys::CL_SCAN_PARSE_PE
+        | sys::CL_SCAN_PARSE_ONENOTE
+        | sys::CL_SCAN_PARSE_IMAGE;
+    if config.scan_archives {
+        options.parse |= sys::CL_SCAN_PARSE_ARCHIVE | sys::CL_SCAN_PARSE_XMLDOCS;
+    }
+    if config.heuristic {
+        options.general = sys::CL_SCAN_GENERAL_HEURISTICS;
+        options.heuristic = sys::CL_SCAN_HEURISTIC_BROKEN
+            | sys::CL_SCAN_HEURISTIC_EXCEEDS_MAX
+            | sys::CL_SCAN_HEURISTIC_PHISHING_SSL_MISMATCH
+            | sys::CL_SCAN_HEURISTIC_PHISHING_CLOAK
+            | sys::CL_SCAN_HEURISTIC_MACROS
+            | sys::CL_SCAN_HEURISTIC_ENCRYPTED_ARCHIVE
+            | sys::CL_SCAN_HEURISTIC_ENCRYPTED_DOC;
+    }
+    options
+}
+
+#[cfg(test)]
+pub(crate) const EICAR_SIGNATURE: &[u8] =
+    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::database_path_candidates;
+    use std::path::PathBuf;
+
+    pub(crate) fn test_database_path() -> Option<PathBuf> {
+        let path = database_path_candidates()
+            .into_iter()
+            .find(|candidate| has_signatures(candidate))?;
+        Some(path)
+    }
+
+    fn has_signatures(candidate: &Path) -> bool {
+        if !candidate.is_dir() {
+            return false;
+        }
+        std::fs::read_dir(candidate)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    name.ends_with(".cvd") || name.ends_with(".cld")
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn library_version_is_reported() {
+        let version = library_version();
+        assert!(!version.is_empty() && version != "unknown", "version: {version}");
+    }
+
+    #[test]
+    fn missing_database_directory_is_an_error() {
+        let config = ScanConfig::default();
+        let path = std::env::temp_dir().join("rustyclam-no-such-db-dir-xyz");
+        let result = ClamEngine::load(&path, &config);
+        assert!(matches!(result, Err(CoreError::ClamAv(_))));
+    }
+
+    #[test]
+    fn engine_information_is_populated() {
+        let Some(db) = test_database_path() else {
+            eprintln!("пропуск: базы ClamAV не найдены");
+            return;
+        };
+        let engine = ClamEngine::load(&db, &ScanConfig::default()).expect("движок должен загрузиться");
+        let info = engine.info();
+        assert!(info.databases_loaded);
+        assert!(info.signatures > 0);
+        assert_eq!(info.database_path, db);
+        assert!(!info.clamav_version.is_empty());
+    }
+
+    #[test]
+    fn clean_file_is_clean_and_eicar_is_detected() {
+        let Some(db) = test_database_path() else {
+            eprintln!("пропуск: базы ClamAV не найдены");
+            return;
+        };
+        let engine = ClamEngine::load(&db, &ScanConfig::default()).expect("движок должен загрузиться");
+        let dir = std::env::temp_dir().join(format!("rustyclam-clamav-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clean_path = dir.join("clean.txt");
+        std::fs::write(&clean_path, b"hello, this is a plain text file").unwrap();
+        let clean = engine.scan_file(&clean_path).unwrap();
+        assert!(!clean.infected);
+        assert_eq!(clean.signature, None);
+
+        let eicar_path = dir.join("eicar.com");
+        std::fs::write(&eicar_path, EICAR_SIGNATURE).unwrap();
+        let infected = engine.scan_file(&eicar_path).unwrap();
+        assert!(infected.infected);
+        assert_eq!(infected.signature.as_deref(), Some("Eicar-Test-Signature"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scanning_missing_file_returns_error() {
+        let Some(db) = test_database_path() else {
+            eprintln!("пропуск: базы ClamAV не найдены");
+            return;
+        };
+        let engine = ClamEngine::load(&db, &ScanConfig::default()).unwrap();
+        let missing = std::env::temp_dir().join("rustyclam-missing-file-xyz.bin");
+        assert!(engine.scan_file(&missing).is_err());
+    }
+}

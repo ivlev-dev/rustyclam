@@ -1,0 +1,257 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Ru,
+    En,
+}
+
+impl Language {
+    pub fn detect_from_env() -> Self {
+        let raw = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default()
+            .to_lowercase();
+        if raw.starts_with("ru") {
+            Language::Ru
+        } else {
+            Language::En
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        ThemeMode::System
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detection {
+    pub path: PathBuf,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanConfig {
+    pub max_file_size_mb: u64,
+    pub max_file_count: u64,
+    pub max_recursion: u64,
+    pub scan_archives: bool,
+    pub heuristic: bool,
+    pub follow_symlinks: bool,
+    pub exclude_paths: Vec<PathBuf>,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        ScanConfig {
+            max_file_size_mb: 100,
+            max_file_count: 10_000,
+            max_recursion: 16,
+            scan_archives: true,
+            heuristic: true,
+            follow_symlinks: false,
+            exclude_paths: Vec::new(),
+        }
+    }
+}
+
+impl ScanConfig {
+    pub fn sanitized(&self) -> Self {
+        ScanConfig {
+            max_file_size_mb: self.max_file_size_mb.clamp(1, 4096),
+            max_file_count: self.max_file_count.clamp(1, 1_000_000),
+            max_recursion: self.max_recursion.clamp(1, 128),
+            scan_archives: self.scan_archives,
+            heuristic: self.heuristic,
+            follow_symlinks: self.follow_symlinks,
+            exclude_paths: self.exclude_paths.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanStatus {
+    Clean,
+    ThreatsFound,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub id: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    pub targets: Vec<PathBuf>,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub detections: Vec<Detection>,
+    pub errors: u64,
+    pub status: ScanStatus,
+    pub engine_version: String,
+    pub database_version: String,
+    pub signatures: u64,
+}
+
+impl ScanReport {
+    pub fn is_clean(&self) -> bool {
+        self.status == ScanStatus::Clean
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ScanEvent {
+    Preparing {
+        targets: Vec<PathBuf>,
+    },
+    Started {
+        total_files: u64,
+        targets: Vec<PathBuf>,
+    },
+    Progress {
+        done: u64,
+        total: u64,
+        current: PathBuf,
+        bytes: u64,
+    },
+    Detected {
+        detection: Detection,
+    },
+    Warning {
+        path: Option<PathBuf>,
+        message: String,
+    },
+    Finished {
+        report: ScanReport,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineEntry {
+    pub id: String,
+    pub original_path: PathBuf,
+    pub file_name: String,
+    pub signature: String,
+    pub quarantined_at: DateTime<Utc>,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanSettings {
+    pub max_file_size_mb: u64,
+    pub scan_archives: bool,
+    pub heuristic: bool,
+    pub follow_symlinks: bool,
+    pub exclude_paths: Vec<PathBuf>,
+}
+
+impl Default for ScanSettings {
+    fn default() -> Self {
+        let config = ScanConfig::default();
+        ScanSettings {
+            max_file_size_mb: config.max_file_size_mb,
+            scan_archives: config.scan_archives,
+            heuristic: config.heuristic,
+            follow_symlinks: config.follow_symlinks,
+            exclude_paths: config.exclude_paths,
+        }
+    }
+}
+
+impl From<&ScanSettings> for ScanConfig {
+    fn from(value: &ScanSettings) -> Self {
+        let defaults = ScanConfig::default();
+        ScanConfig {
+            max_file_size_mb: value.max_file_size_mb.max(1),
+            max_file_count: defaults.max_file_count,
+            max_recursion: defaults.max_recursion,
+            scan_archives: value.scan_archives,
+            heuristic: value.heuristic,
+            follow_symlinks: value.follow_symlinks,
+            exclude_paths: value.exclude_paths.clone(),
+        }
+        .sanitized()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub language: Language,
+    pub theme: ThemeMode,
+    pub notifications: bool,
+    pub realtime_protection: bool,
+    pub autostart: bool,
+    pub scan: ScanSettings,
+    pub database_path: Option<PathBuf>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            language: Language::detect_from_env(),
+            theme: ThemeMode::System,
+            notifications: true,
+            realtime_protection: true,
+            autostart: true,
+            scan: ScanSettings::default(),
+            database_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub clamav_version: String,
+    pub database_version: String,
+    pub signatures: u64,
+    pub database_path: PathBuf,
+    pub databases_loaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStage {
+    Checking,
+    Downloading,
+    Loading,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub stage: UpdateStage,
+    pub percent: Option<u8>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOutcome {
+    pub updated: bool,
+    pub database_version: Option<String>,
+    pub signatures: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanTargetKind {
+    Quick,
+    Custom,
+}
