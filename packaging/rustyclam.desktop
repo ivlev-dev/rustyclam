@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RustyClam
+GenericName=Antivirus
+Comment=Antivirus powered by ClamAV with real-time protection
+Comment[ru]=Антивирус на движке ClamAV с фоновой защитой
+Exec=rustyclam
+Icon=rustyclam
+Terminal=false
+Categories=Utility;Security;System;
+Keywords=antivirus;clamav;security;
+StartupNotify=true
