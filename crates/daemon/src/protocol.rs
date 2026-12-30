@@ -46,8 +46,6 @@ impl DaemonConfig {
             || self.scan.max_file_size_mb != other.scan.max_file_size_mb
             || self.scan.max_file_count != other.scan.max_file_count
             || self.scan.max_recursion != other.scan.max_recursion
-            || self.scan.scan_archives != other.scan.scan_archives
-            || self.scan.heuristic != other.scan.heuristic
     }
 }
 
@@ -181,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn config_engine_differs_detects_scan_changes() {
+    fn config_engine_differs_only_for_engine_settings() {
         let base = DaemonConfig {
             database_path: PathBuf::from("/var/lib/clamav"),
             scan: ScanConfig::default(),
@@ -191,9 +189,13 @@ mod tests {
         let mut other = base.clone();
         other.realtime_protection = false;
         other.language = Language::En;
+        other.scan.scan_archives = !other.scan.scan_archives;
+        other.scan.heuristic = !other.scan.heuristic;
+        other.scan.follow_symlinks = !other.scan.follow_symlinks;
+        other.scan.exclude_paths.push(PathBuf::from("/tmp/skip"));
         assert!(!base.engine_differs(&other));
 
-        other.scan.scan_archives = !other.scan.scan_archives;
+        other.scan.max_file_size_mb += 1;
         assert!(base.engine_differs(&other));
 
         let mut third = base.clone();

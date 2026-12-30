@@ -239,7 +239,9 @@ fn process_realtime_file(
     }
     let scan_result = {
         let guard = lock_mutex(&state.engine);
-        guard.as_ref().map(|engine| engine.scan_file(path))
+        guard
+            .as_ref()
+            .map(|engine| engine.scan_file_with_config(path, &config.scan))
     };
     let Some(scan_result) = scan_result else {
         return;
@@ -514,7 +516,7 @@ fn handle_scan(
                 let workers = std::thread::available_parallelism()
                     .map(|value| value.get())
                     .unwrap_or(1)
-                    .clamp(1, 4);
+                    .clamp(1, 8);
                 scan_with_engine_parallel(
                     engine,
                     &targets,
