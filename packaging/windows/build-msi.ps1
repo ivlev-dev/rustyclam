@@ -25,6 +25,7 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
 
 $wixVersion = '5.0.2'
 $archName = $Arch.ToLowerInvariant()
+$wixArch = if ($archName -eq 'amd64') { 'x64' } else { 'arm64' }
 
 $versionMatch = [regex]::Match($Version, '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 if (-not $versionMatch.Success) {
@@ -118,7 +119,7 @@ New-Item -ItemType Directory -Path $intermediateDir -Force | Out-Null
 $wixArgs = @(
     'build',
     $wxsPath,
-    '-arch', $archName,
+    '-arch', $wixArch,
     '-bindpath', "staging=$stagingPath",
     '-d', "Version=$msiVersion",
     '-intermediateFolder', $intermediateDir,
