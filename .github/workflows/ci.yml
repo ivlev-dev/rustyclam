@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclamav-dev libfreshclam-dev \
+            libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
+            clang cmake
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclamav-dev libfreshclam-dev clamav-freshclam \
+            libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
+            clang cmake
+      - name: Update virus definitions
+        run: sudo freshclam || true
+      - name: Check UI licensing boundary
+        run: |
+          if cargo tree -p rustyclam-app | grep -Eq 'rustyclam-(core|daemon|helper)'; then
+            echo "UI must not depend on GPL crates" >&2
+            exit 1
+          fi
+      - run: cargo test --workspace
+
+  build-macos:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install ClamAV
+        run: brew install clamav pkg-config
+      - name: Build
+        run: cargo build --locked -p rustyclam-app -p rustyclam-daemon
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Cache ClamAV Windows SDK
+        id: clamav-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\clamav\clamav-1.5.5.win.x64
+          key: clamav-win-1.5.5-x64
+      - name: Download ClamAV Windows SDK
+        if: steps.clamav-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\clamav | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip" -OutFile C:\clamav\clamav.zip
+          Expand-Archive -Path C:\clamav\clamav.zip -DestinationPath C:\clamav -Force
+      - name: Build
+        shell: pwsh
+        run: |
+          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
+          $env:CLAMAV_LIB_DIR = $clamav
+          $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav "include"
+          cargo build --locked -p rustyclam-app -p rustyclam-daemon

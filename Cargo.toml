@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/daemon", "crates/app"]
+members = [
+    "crates/protocol",
+    "crates/clamav-sys",
+    "crates/core",
+    "crates/daemon",
+    "crates/helper",
+    "crates/app",
+]
 
 [workspace.package]
 version = "0.1.0"

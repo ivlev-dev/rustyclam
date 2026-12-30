@@ -9,6 +9,15 @@ ExecStart=%h/.local/bin/rustyclamd
 Restart=on-failure
 RestartSec=2
 Nice=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target

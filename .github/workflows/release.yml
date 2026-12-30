@@ -1,0 +1,221 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "RustyClam ${GITHUB_REF_NAME#v}" --generate-notes
+
+  linux-artifacts:
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclamav-dev libfreshclam-dev \
+            libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
+            clang cmake
+      - name: Build
+        run: cargo build --release --locked --workspace
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DIR="rustyclam-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${DIR}"
+          cp target/release/rustyclam target/release/rustyclamd target/release/rustyclam-helper "dist/${DIR}/"
+          cp packaging/rustyclam.desktop assets/icons/rustyclam.svg "dist/${DIR}/"
+          cp packaging/rustyclamd.service packaging/rustyclam-helper.service packaging/rustyclam-helper.json.example "dist/${DIR}/"
+          cp README.md LICENSE crates/protocol/LICENSE "dist/${DIR}/LICENSE-PROTOCOL"
+          cp crates/app/LICENSE-APACHE "dist/${DIR}/LICENSE-APP"
+          cp crates/app/assets/fonts/OFL.txt "dist/${DIR}/OFL.txt"
+          tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
+          (cd dist && sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+
+  macos-artifacts:
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install ClamAV
+        run: brew install clamav pkg-config
+      - name: Build
+        run: cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          DIR="rustyclam-${VERSION}-macos-${ARCH}"
+          mkdir -p "dist/${DIR}"
+          cp target/release/rustyclam target/release/rustyclamd "dist/${DIR}/"
+          cp packaging/rustyclam.desktop assets/icons/rustyclam.svg "dist/${DIR}/"
+          cp README.md LICENSE crates/protocol/LICENSE "dist/${DIR}/LICENSE-PROTOCOL"
+          cp crates/app/LICENSE-APACHE "dist/${DIR}/LICENSE-APP"
+          cp crates/app/assets/fonts/OFL.txt "dist/${DIR}/OFL.txt"
+          tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
+          (cd dist && sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+
+  windows-artifacts:
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Cache ClamAV Windows SDK
+        id: clamav-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\clamav\clamav-1.5.5.win.x64
+          key: clamav-win-1.5.5-x64
+      - name: Download ClamAV Windows SDK
+        if: steps.clamav-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\clamav | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip" -OutFile C:\clamav\clamav.zip
+          Expand-Archive -Path C:\clamav\clamav.zip -DestinationPath C:\clamav -Force
+      - name: Build
+        shell: pwsh
+        run: |
+          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
+          $env:CLAMAV_LIB_DIR = $clamav
+          $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav "include"
+          cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
+          $dir = "rustyclam-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist\$dir" | Out-Null
+          Copy-Item target\release\rustyclam.exe "dist\$dir\"
+          Copy-Item target\release\rustyclamd.exe "dist\$dir\"
+          Copy-Item "$clamav\*.dll" "dist\$dir\"
+          Copy-Item "$clamav\freshclam.exe" "dist\$dir\"
+          Copy-Item "$clamav\certs" "dist\$dir\certs" -Recurse
+          Copy-Item "$clamav\conf_examples" "dist\$dir\conf_examples" -Recurse
+          Copy-Item README.md, LICENSE "dist\$dir\"
+          Copy-Item crates\protocol\LICENSE "dist\$dir\LICENSE-PROTOCOL"
+          Copy-Item crates\app\LICENSE-APACHE "dist\$dir\LICENSE-APP"
+          Copy-Item crates\app\assets\fonts\OFL.txt "dist\$dir\OFL.txt"
+          Compress-Archive -Path "dist\$dir" -DestinationPath "dist\$dir.zip" -Force
+          $hash = (Get-FileHash "dist\$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $dir.zip" | Out-File "dist\$dir.zip.sha256" -Encoding ascii
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\*.zip, dist\*.sha256 | ForEach-Object {
+            gh release upload "${{ github.ref_name }}" $_.FullName --clobber
+          }
+
+  arch-package:
+    needs: create-release
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust cargo pkgconf clang cmake vulkan-headers \
+            clamav wayland libxkbcommon fontconfig vulkan-icd-loader curl github-cli
+      - name: Build Arch package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          REF="${GITHUB_REF_NAME}"
+          useradd -m builder
+          rm -rf /build && mkdir -p /build /out
+          cd /build
+          curl -L --fail -o "rustyclam-${VERSION}.tar.gz" \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${REF}.tar.gz"
+          SUM="$(sha256sum "rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
+          cp "${GITHUB_WORKSPACE}/packaging/aur/PKGBUILD" PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^sha256sums=.*/sha256sums=('${SUM}')/" PKGBUILD
+          chown -R builder:builder /build
+          runuser -u builder -- bash -lc 'cd /build && makepkg -f --noconfirm'
+          runuser -u builder -- bash -lc 'cd /build && makepkg --printsrcinfo > .SRCINFO'
+          cp PKGBUILD .SRCINFO /out/
+          cp ./*.pkg.tar.zst /out/
+          (cd /out && sha256sum *.pkg.tar.zst > rustyclam-arch.sha256)
+          mkdir -p "${GITHUB_WORKSPACE}/aur-out"
+          cp /out/PKGBUILD /out/.SRCINFO /out/*.pkg.tar.zst "${GITHUB_WORKSPACE}/aur-out/"
+      - name: Upload Arch package to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" /out/*.pkg.tar.zst /out/rustyclam-arch.sha256 --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-files
+          include-hidden-files: true
+          path: aur-out/*
+
+  publish-aur:
+    needs: arch-package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aur-files
+          path: aur-files
+      - name: Publish to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          git clone ssh://aur@aur.archlinux.org/rustyclam.git aur-repo
+          cp aur-files/PKGBUILD aur-files/.SRCINFO aur-repo/
+          cd aur-repo
+          git config user.name "ivlev.dev"
+          git config user.email "ai@itegroup.ru"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package is up to date"
+          else
+            git commit -m "chore: обновить пакет до версии ${GITHUB_REF_NAME#v}"
+            git push origin HEAD:master
+          fi

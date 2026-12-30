@@ -14,7 +14,14 @@ pub struct RingSpec {
 
 const RING_GAP: f32 = 17.0;
 
-fn arc_path(center_x: f32, center_y: f32, radius: f32, start_deg: f32, sweep_deg: f32, width: f32) -> Option<Path> {
+fn arc_path(
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    width: f32,
+) -> Option<Path> {
     if radius <= 0.0 || sweep_deg.abs() < 0.01 {
         return None;
     }

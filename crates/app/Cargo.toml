@@ -3,7 +3,7 @@ name = "rustyclam-app"
 description = "Desktop-приложение RustyClam на GPUI"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "Apache-2.0"
 rust-version.workspace = true
 
 [[bin]]
@@ -11,14 +11,19 @@ name = "rustyclam"
 path = "src/main.rs"
 
 [dependencies]
-rustyclam-core = { path = "../core" }
-rustyclam-daemon = { path = "../daemon" }
+rustyclam-protocol = { path = "../protocol" }
 gpui.workspace = true
-gpui_platform = { version = "0.3.0", features = ["wayland"] }
 async-channel = "2.5"
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+notify-rust.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { version = "0.3.0" }
 
 [dev-dependencies]
 rand.workspace = true

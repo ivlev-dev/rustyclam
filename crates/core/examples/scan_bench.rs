@@ -7,8 +7,14 @@ use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let target = args.get(1).cloned().unwrap_or_else(|| String::from("/usr/bin"));
-    let workers: usize = args.get(2).and_then(|value| value.parse().ok()).unwrap_or(4);
+    let target = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| String::from("/usr/bin"));
+    let workers: usize = args
+        .get(2)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
     let database = default_database_path();
     let config = ScanConfig::default();
     let started = Instant::now();

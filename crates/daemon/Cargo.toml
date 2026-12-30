@@ -16,13 +16,18 @@ path = "src/bin/rustyclamd.rs"
 
 [dependencies]
 rustyclam-core = { path = "../core" }
+rustyclam-protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
 async-channel = "2.5"
 notify = "9"
-libc = "0.2"
-ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+chrono.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
-chrono.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }

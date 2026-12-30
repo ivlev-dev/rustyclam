@@ -797,6 +797,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clamav-sys"
+version = "0.1.0"
+dependencies = [
+ "pkg-config",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4416,9 +4423,9 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui_platform",
+ "notify-rust",
  "rand 0.8.8",
- "rustyclam-core",
- "rustyclam-daemon",
+ "rustyclam-protocol",
  "serde",
  "serde_json",
 ]
@@ -4429,11 +4436,13 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
+ "clamav-sys",
  "directories",
  "libc",
  "notify-rust",
  "pkg-config",
  "rand 0.8.8",
+ "rustyclam-protocol",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4452,6 +4461,32 @@ dependencies = [
  "notify",
  "rand 0.8.8",
  "rustyclam-core",
+ "rustyclam-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rustyclam-helper"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "rustyclam-core",
+ "rustyclam-protocol",
+ "serde",
+ "serde_json",
+ "walkdir",
+]
+
+[[package]]
+name = "rustyclam-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "directories",
+ "libc",
+ "rand 0.8.8",
  "serde",
  "serde_json",
 ]

@@ -8,16 +8,19 @@ mod theme;
 mod views;
 mod widgets;
 
-use app::RustyClamApp;
+use app::{RustyClamApp, acquire_ui_lock};
 use gpui::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use gpui_platform::application;
-use rustyclam_core::AppPaths;
+use rustyclam_protocol::ipc::{Listener, Stream};
+use rustyclam_protocol::paths::AppPaths;
 use std::borrow::Cow;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn load_fonts(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
@@ -37,49 +40,73 @@ fn window_size() -> gpui::Size<gpui::Pixels> {
     if let Ok(raw) = std::env::var("RUSTYCLAM_WINDOW_SIZE") {
         let lower = raw.to_lowercase();
         let mut parts = lower.split('x');
-        if let (Some(width), Some(height)) = (parts.next(), parts.next()) {
-            if let (Ok(width), Ok(height)) = (width.trim().parse::<f32>(), height.trim().parse::<f32>()) {
-                if width >= 420.0 && height >= 420.0 {
-                    return size(px(width), px(height));
-                }
-            }
+        if let (Some(width), Some(height)) = (parts.next(), parts.next())
+            && let (Ok(width), Ok(height)) =
+                (width.trim().parse::<f32>(), height.trim().parse::<f32>())
+            && width >= 420.0
+            && height >= 420.0
+        {
+            return size(px(width), px(height));
         }
     }
     size(px(1180.), px(800.))
 }
 
-fn ui_socket_path() -> PathBuf {
-    let paths = AppPaths::discover()
-        .unwrap_or_else(|_| AppPaths::with_root(crate::picker::home_dir().join(".rustyclam")));
-    let _ = paths.ensure_dirs();
-    paths.ui_socket_path()
+fn resolve_paths() -> AppPaths {
+    AppPaths::discover()
+        .unwrap_or_else(|| AppPaths::with_root(crate::picker::home_dir().join(".rustyclam")))
 }
 
 fn signal_existing_instance(socket: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(socket) else {
-        return false;
-    };
     let quick = std::env::var("RUSTYCLAM_AUTO_SCAN").ok().as_deref() == Some("quick");
     let command = if quick { "scan-quick\n" } else { "activate\n" };
-    stream.write_all(command.as_bytes()).is_ok()
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(mut stream) = Stream::connect(socket)
+            && stream.write_all(command.as_bytes()).is_ok()
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--daemon") {
-        if let Err(error) = rustyclam_daemon::run_daemon() {
-            eprintln!("rustyclamd: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
+    #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        eprintln!("RustyClam работает только в Wayland-сессии: переменная WAYLAND_DISPLAY не задана.");
+        eprintln!(
+            "RustyClam работает только в Wayland-сессии: переменная WAYLAND_DISPLAY не задана."
+        );
         std::process::exit(1);
     }
-    let socket_path = ui_socket_path();
-    if signal_existing_instance(&socket_path) {
-        return;
-    }
+    let paths = resolve_paths();
+    let _ = paths.ensure_dirs();
+    let socket_path = paths.ui_socket_path();
+    let ui_lock = match acquire_ui_lock(&paths) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+            let _ = signal_existing_instance(&socket_path);
+            return;
+        }
+        Err(error) => {
+            eprintln!("rustyclam: не удалось получить блокировку UI: {error}");
+            std::process::exit(1);
+        }
+    };
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = match Listener::bind(&socket_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("rustyclam: не удалось открыть ui.sock: {error}");
+            std::process::exit(1);
+        }
+    };
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    let _ui_lock = ui_lock;
     application().run(move |cx: &mut App| {
         load_fonts(cx);
         let bounds = Bounds::centered(None, window_size(), cx);
@@ -93,12 +120,10 @@ fn main() {
             window_min_size: Some(size(px(520.), px(520.))),
             ..Default::default()
         };
-        let socket_for_window = socket_path.clone();
         cx.open_window(options, move |window, cx| {
             let app = cx.new(RustyClamApp::new);
-            let socket = socket_for_window.clone();
             app.update(cx, |app, cx| {
-                app.start_single_instance(window, cx, socket);
+                app.start_single_instance(window, cx, listener);
             });
             app
         })

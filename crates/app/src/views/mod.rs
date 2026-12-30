@@ -4,20 +4,18 @@ pub mod quarantine;
 pub mod scan;
 pub mod settings;
 
-use crate::app::{
-    ConfirmDialog, EngineState, EventItem, EventKind, RustyClamApp, Screen,
-};
+use crate::app::{ConfirmDialog, EngineState, EventItem, EventKind, RustyClamApp, Screen};
 use crate::format::{compact_path, format_count, format_short_datetime};
 use crate::i18n::{Strings, format as fmt};
 use crate::icons::{Icon, icon, spinning};
 use crate::picker::{entry_size_label, picker_confirm_label};
 use crate::theme::*;
+use crate::widgets::hover_spring;
 use crate::widgets::*;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Div, FontWeight, IntoElement,
     Pixels, Rgba, SharedString, Stateful, Window, deferred, div, ease_out_quint, prelude::*, px,
 };
-use crate::widgets::hover_spring;
 use std::time::Duration as StdDuration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,7 +76,13 @@ pub fn render_root(
         root = root
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(content),
+            )
             .child(render_bottom_nav(app, theme, s, cx));
     } else {
         root = root
@@ -205,11 +209,11 @@ fn render_sidebar(
                     ),
             )
     } else {
-        div()
-            .flex()
-            .justify_center()
-            .pb(px(20.))
-            .child(icon(Icon::Logo, 26.0, theme.sidebar_accent))
+        div().flex().justify_center().pb(px(20.)).child(icon(
+            Icon::Logo,
+            26.0,
+            theme.sidebar_accent,
+        ))
     };
     sidebar = sidebar.child(brand);
 
@@ -244,7 +248,11 @@ fn render_sidebar(
                 hover_spring(target),
                 move |layer, phase| {
                     let t = phase.0.clamp(0.0, 1.0);
-                    layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.sidebar_active, t))
+                    layer.bg(lerp_color(
+                        gpui::rgba(0x00000000),
+                        theme_copy.sidebar_active,
+                        t,
+                    ))
                 },
             );
         let icon_element = icon(icon_name, 18.0, base_color).with_spring(
@@ -320,11 +328,7 @@ fn render_sidebar_footer(
             ),
             Some(fmt(s.version_line, &[("version", &info.clamav_version)])),
         ),
-        EngineState::Unavailable(_) => (
-            theme.sidebar_danger,
-            s.database_missing.to_string(),
-            None,
-        ),
+        EngineState::Unavailable(_) => (theme.sidebar_danger, s.database_missing.to_string(), None),
     };
     let updating = app.is_updating();
     let update_label = if updating {
@@ -350,7 +354,12 @@ fn render_sidebar_footer(
                     .border_1()
                     .border_color(theme.sidebar_border)
                     .child(if loading {
-                        spinning("sidebar-rail-spinner", Icon::Refresh, 15.0, theme.sidebar_muted)
+                        spinning(
+                            "sidebar-rail-spinner",
+                            Icon::Refresh,
+                            15.0,
+                            theme.sidebar_muted,
+                        )
                     } else {
                         dot(status_color, 8.).into_any_element()
                     }),
@@ -369,7 +378,9 @@ fn render_sidebar_footer(
                     .text_color(theme.sidebar_text)
                     .when(!updating, |this| {
                         this.cursor_pointer().hover(|style| {
-                            style.bg(gpui::rgba(0xFFFFFF1F)).text_color(theme.sidebar_text)
+                            style
+                                .bg(gpui::rgba(0xFFFFFF1F))
+                                .text_color(theme.sidebar_text)
                         })
                     })
                     .when(updating, |this| this.opacity(0.6))
@@ -379,7 +390,12 @@ fn render_sidebar_footer(
                         }
                     }))
                     .child(if updating {
-                        spinning("sidebar-rail-spinner", Icon::Refresh, 16.0, theme.sidebar_text)
+                        spinning(
+                            "sidebar-rail-spinner",
+                            Icon::Refresh,
+                            16.0,
+                            theme.sidebar_text,
+                        )
                     } else {
                         icon(Icon::Refresh, 16.0, theme.sidebar_text).into_any_element()
                     }),
@@ -506,15 +522,17 @@ fn render_bottom_nav(
                 hover_spring(target),
                 move |layer, phase| {
                     let t = phase.0.clamp(0.0, 1.0);
-                    layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.sidebar_active, t))
+                    layer.bg(lerp_color(
+                        gpui::rgba(0x00000000),
+                        theme_copy.sidebar_active,
+                        t,
+                    ))
                 },
             );
         let icon_element = icon(icon_name, 20.0, color).with_spring(
             SharedString::from(format!("bottom-icon-{screen:?}")),
             hover_spring(hovered),
-            move |svg, phase| {
-                svg.text_color(lerp_color(color, theme_copy.sidebar_text, phase.0))
-            },
+            move |svg, phase| svg.text_color(lerp_color(color, theme_copy.sidebar_text, phase.0)),
         );
         bar = bar.child(
             div()
@@ -541,11 +559,7 @@ fn render_bottom_nav(
                             SharedString::from(format!("bottom-fg-{screen:?}")),
                             hover_spring(hovered),
                             move |text, phase| {
-                                text.text_color(lerp_color(
-                                    color,
-                                    theme_copy.sidebar_text,
-                                    phase.0,
-                                ))
+                                text.text_color(lerp_color(color, theme_copy.sidebar_text, phase.0))
                             },
                         )
                         .child(label),
@@ -641,7 +655,9 @@ fn render_confirm(
                                 ControlSize::Normal,
                                 true,
                             )
-                            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.close_confirm(cx))),
+                            .on_click(
+                                cx.listener(|app, _: &ClickEvent, _, cx| app.close_confirm(cx)),
+                            ),
                         )
                         .child(
                             button(
@@ -659,7 +675,9 @@ fn render_confirm(
                                 ControlSize::Normal,
                                 true,
                             )
-                            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.execute_confirm(cx))),
+                            .on_click(
+                                cx.listener(|app, _: &ClickEvent, _, cx| app.execute_confirm(cx)),
+                            ),
                         ),
                 ),
         )
@@ -784,7 +802,14 @@ fn render_picker_modal(
         .h(px(320.))
         .px(px(10.))
         .pb(px(10.));
-    if let Some(error) = error {
+    if picker.loading {
+        list = list.child(div().flex().justify_center().py(px(24.)).child(spinning(
+            "picker-spinner",
+            Icon::Refresh,
+            18.0,
+            theme.text_muted,
+        )));
+    } else if let Some(error) = error {
         list = list.child(
             div()
                 .px(px(10.))
@@ -831,7 +856,11 @@ fn render_picker_modal(
                     hover_spring(hovered || is_selected),
                     move |layer, phase| {
                         let t = phase.0.clamp(0.0, 1.0);
-                        layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.accent_soft, t))
+                        layer.bg(lerp_color(
+                            gpui::rgba(0x00000000),
+                            theme_copy.accent_soft,
+                            t,
+                        ))
                     },
                 );
             let row = div()
@@ -966,12 +995,7 @@ fn render_toasts(
     deferred(stack).priority(120).into_any_element()
 }
 
-pub fn empty_state(
-    icon_name: Icon,
-    title: &'static str,
-    body: &'static str,
-    theme: &Theme,
-) -> Div {
+pub fn empty_state(icon_name: Icon, title: &'static str, body: &'static str, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -1023,6 +1047,12 @@ pub fn event_presentation(
             fmt(s.event_threats, &[("n", &count.to_string())]),
             theme.danger,
             theme.danger_soft,
+        ),
+        EventKind::ScanCompletedWithErrors => (
+            s.event_type_scan,
+            s.event_scan_completed_with_errors.to_string(),
+            theme.warning,
+            theme.warning_soft,
         ),
         EventKind::ScanCancelled => (
             s.event_type_scan,

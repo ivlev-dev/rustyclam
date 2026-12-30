@@ -1,28 +1,39 @@
-use crate::protocol::{DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ServerMessage};
+use crate::protocol::{
+    AppSettings, DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ScanReport, ServerMessage,
+    SystemStatus, Verdict,
+};
 use async_channel::{Sender, TryRecvError, TrySendError};
+use chrono::{DateTime, Utc};
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rustyclam_core::{
-    AppPaths, ClamEngine, DesktopNotifier, Language, Notifier, Quarantine, ScanConfig, ScanEvent,
-    SettingsStore, default_database_path, realtime_watch_targets, scan_with_engine_parallel,
-    update_databases,
+    AppPaths, ClamEngine, DesktopNotifier, HistoryStore, Language, Notifier, Quarantine,
+    ScanConfig, ScanEvent, SettingsStore, default_database_path, max_threads,
+    realtime_watch_targets, scan_with_engine_parallel, update_databases,
 };
+use rustyclam_protocol::ipc::{Listener, Stream};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_SUBSCRIBERS: usize = 32;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_REPORT_BYTES: u64 = 2 * 1024 * 1024;
 const WATCH_QUEUE_CAPACITY: usize = 4096;
 const MAX_PENDING_PATHS: usize = 8192;
+const MAX_REPORTS: usize = 200;
+const MAX_PROCESSED: usize = 4096;
+const PROCESSED_WINDOW: Duration = Duration::from_secs(5);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_UPDATE_POLL: Duration = Duration::from_secs(30);
+const HELPER_MARKER_DEFAULT: &str = "/run/rustyclam/helper.active";
+const HELPER_REPORTS_DEFAULT: &str = "/var/lib/rustyclam/reports";
 
 struct ConnGuard<'a>(&'a AtomicUsize);
 
@@ -81,6 +92,13 @@ struct ActiveScan {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProcessedStamp {
+    modified_ns: u128,
+    size: u64,
+    recorded_at: Instant,
+}
+
 struct SharedState {
     paths: AppPaths,
     socket_path: PathBuf,
@@ -94,34 +112,175 @@ struct SharedState {
     watch_paths: Vec<PathBuf>,
     watch_tx: std::sync::mpsc::SyncSender<PathBuf>,
     realtime_tx: Mutex<Option<async_channel::Sender<PathBuf>>>,
-    processed: Mutex<HashMap<PathBuf, Instant>>,
+    processed: Mutex<HashMap<PathBuf, ProcessedStamp>>,
     notify: bool,
     stop: Arc<AtomicBool>,
     connections: AtomicUsize,
     reloading: AtomicBool,
     reload_again: AtomicBool,
     updating: AtomicBool,
+    last_update_check: Mutex<Option<DateTime<Utc>>>,
 }
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn broadcast(state: &SharedState, message: ServerMessage) {
-    let mut subscribers = lock_mutex(&state.subscribers);
-    subscribers.retain(|sender| match sender.try_send(message.clone()) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) => false,
-        Err(TrySendError::Closed(_)) => false,
-    });
+    let snapshot: Vec<Sender<ServerMessage>> = {
+        let subscribers = lock_mutex(&state.subscribers);
+        subscribers.clone()
+    };
+    let mut failed: Vec<Sender<ServerMessage>> = Vec::new();
+    for sender in &snapshot {
+        match sender.try_send(message.clone()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
+                failed.push(sender.clone());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        let mut subscribers = lock_mutex(&state.subscribers);
+        subscribers.retain(|sender| !failed.iter().any(|bad| bad.same_channel(sender)));
+    }
 }
 
-fn send_message(writer: &mut UnixStream, message: &ServerMessage) -> io::Result<()> {
+fn send_message(writer: &mut Stream, message: &ServerMessage) -> io::Result<()> {
     let mut payload = serde_json::to_vec(message)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     payload.push(b'\n');
     writer.write_all(&payload)?;
     writer.flush()
+}
+
+fn send_error(writer: &mut Stream, message: impl Into<String>) {
+    let _ = send_message(
+        writer,
+        &ServerMessage::Error {
+            message: message.into(),
+        },
+    );
+}
+
+fn helper_is_active() -> bool {
+    let marker = std::env::var_os("RUSTYCLAM_HELPER_ACTIVE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(HELPER_MARKER_DEFAULT));
+    let Ok(contents) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    let Ok(pid) = contents.trim().parse::<u32>() else {
+        return false;
+    };
+    pid > 0 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn database_age_secs(database_path: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(database_path).ok()?;
+    let mut newest: Option<SystemTime> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !extension.eq_ignore_ascii_case("cvd") && !extension.eq_ignore_ascii_case("cld") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if newest.is_none_or(|current| modified > current) {
+            newest = Some(modified);
+        }
+    }
+    let newest = newest?;
+    Some(
+        SystemTime::now()
+            .duration_since(newest)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    )
+}
+
+fn build_system_status(state: &SharedState) -> SystemStatus {
+    let config = lock_mutex(&state.config).clone();
+    SystemStatus {
+        helper_active: helper_is_active(),
+        updating: state.updating.load(Ordering::SeqCst),
+        auto_update: config.auto_update,
+        update_interval_hours: config.update_interval_hours,
+        last_update_check: *lock_mutex(&state.last_update_check),
+        database_age_secs: database_age_secs(&config.database_path),
+    }
+}
+
+fn resolve_database_path(settings: &AppSettings) -> PathBuf {
+    match rustyclam_core::updater::resolve_database_dir(settings.database_path.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            crate::logging::warn(format!("database directory resolution failed: {error}"));
+            default_database_path()
+        }
+    }
+}
+
+fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
+    let max = max_threads();
+    settings.scan_threads = settings.scan_threads.clamp(1, max);
+    settings.realtime_threads = settings.realtime_threads.clamp(1, max);
+    settings.update_interval_hours = settings.update_interval_hours.clamp(1, 168);
+    let scan = ScanConfig::from(&settings.scan).sanitized();
+    settings.scan.max_file_size_mb = scan.max_file_size_mb;
+    settings.scan.scan_archives = scan.scan_archives;
+    settings.scan.heuristic = scan.heuristic;
+    settings.scan.follow_symlinks = scan.follow_symlinks;
+    settings.scan.exclude_paths = scan.exclude_paths;
+    settings
+}
+
+fn apply_config(state: &Arc<SharedState>, new_config: DaemonConfig) {
+    let mut new_config = new_config;
+    new_config.scan = new_config.scan.sanitized();
+    new_config.scan_threads = new_config.scan_threads.clamp(1, 32);
+    new_config.realtime_threads = new_config.realtime_threads.clamp(1, 16);
+    new_config.update_interval_hours = new_config.update_interval_hours.clamp(1, 168);
+    let (engine_changed, realtime_changed, pool_changed) = {
+        let mut guard = lock_mutex(&state.config);
+        let old = std::mem::replace(&mut *guard, new_config.clone());
+        (
+            old.engine_differs(&new_config),
+            old.realtime_protection != new_config.realtime_protection,
+            old.realtime_threads != new_config.realtime_threads,
+        )
+    };
+    if realtime_changed {
+        apply_watcher(state);
+    }
+    if pool_changed {
+        start_realtime_pool(state);
+    }
+    if engine_changed {
+        let state = state.clone();
+        std::thread::spawn(move || load_engine(&state));
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
 }
 
 fn is_relevant_event(kind: EventKind) -> bool {
@@ -156,8 +315,29 @@ fn apply_watcher(state: &Arc<SharedState>) {
         return;
     };
     for path in &state.watch_paths {
-        if path.is_dir() {
-            let _ = watcher.watch(path, RecursiveMode::Recursive);
+        let mode = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => RecursiveMode::Recursive,
+            Ok(metadata) if metadata.is_file() => RecursiveMode::NonRecursive,
+            Ok(_) => {
+                crate::logging::warn(format!(
+                    "realtime watch skipped unsupported path: {}",
+                    path.display()
+                ));
+                continue;
+            }
+            Err(error) => {
+                crate::logging::warn(format!(
+                    "realtime watch skipped {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if let Err(error) = watcher.watch(path, mode) {
+            crate::logging::warn(format!(
+                "realtime watch failed for {}: {error}",
+                path.display()
+            ));
         }
     }
     *guard = Some(watcher);
@@ -189,8 +369,12 @@ fn notify_quarantined(language: Language, name: String) {
 
 fn notify_quarantine_failed(language: Language, name: String) {
     let body = match language {
-        Language::Ru => format!("Фоновая защита: угроза в {name}, не удалось переместить в карантин"),
-        Language::En => format!("Real-time protection: threat in {name}, could not move to quarantine"),
+        Language::Ru => {
+            format!("Фоновая защита: угроза в {name}, не удалось переместить в карантин")
+        }
+        Language::En => {
+            format!("Real-time protection: threat in {name}, could not move to quarantine")
+        }
     };
     spawn_notification(body);
 }
@@ -213,6 +397,77 @@ fn start_realtime_pool(state: &Arc<SharedState>) {
     }
 }
 
+fn mark_processed(
+    processed: &mut HashMap<PathBuf, ProcessedStamp>,
+    path: &Path,
+    modified_ns: u128,
+    size: u64,
+    now: Instant,
+) -> bool {
+    if let Some(previous) = processed.get(path)
+        && previous.modified_ns == modified_ns
+        && previous.size == size
+        && now.saturating_duration_since(previous.recorded_at) < PROCESSED_WINDOW
+    {
+        return false;
+    }
+    processed.insert(
+        path.to_path_buf(),
+        ProcessedStamp {
+            modified_ns,
+            size,
+            recorded_at: now,
+        },
+    );
+    if processed.len() > MAX_PROCESSED {
+        processed
+            .retain(|_, stamp| now.saturating_duration_since(stamp.recorded_at) < PROCESSED_WINDOW);
+    }
+    if processed.len() > MAX_PROCESSED {
+        processed.clear();
+        processed.insert(
+            path.to_path_buf(),
+            ProcessedStamp {
+                modified_ns,
+                size,
+                recorded_at: now,
+            },
+        );
+    }
+    true
+}
+
+fn is_regular_file_nofollow(path: &Path) -> Option<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    Some(metadata)
+}
+
+fn realtime_path_allowed(state: &SharedState, config: &DaemonConfig, canonical: &Path) -> bool {
+    if is_internal_path(state, canonical) {
+        return false;
+    }
+    let excluded = config.scan.exclude_paths.iter().any(|excluded| {
+        if excluded.as_os_str().is_empty() {
+            return false;
+        }
+        let resolved = std::fs::canonicalize(excluded).unwrap_or_else(|_| excluded.clone());
+        canonical.starts_with(&resolved)
+    });
+    if excluded {
+        return false;
+    }
+    if state.watch_paths.is_empty() {
+        return true;
+    }
+    state.watch_paths.iter().any(|root| {
+        let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        canonical.starts_with(&resolved)
+    })
+}
+
 fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
     let config = {
         let guard = lock_mutex(&state.config);
@@ -221,28 +476,21 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
     if !config.realtime_protection {
         return;
     }
-    if is_internal_path(state, path) {
+    if is_regular_file_nofollow(path).is_none() {
         return;
     }
-    if config
-        .scan
-        .exclude_paths
-        .iter()
-        .any(|excluded| !excluded.as_os_str().is_empty() && path.starts_with(excluded))
-    {
-        return;
-    }
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(path) => path,
         Err(_) => return,
     };
-    if !metadata.is_file() {
+    if !realtime_path_allowed(state, &config, &canonical) {
         return;
     }
-    let max_bytes = config
-        .scan
-        .max_file_size_mb
-        .saturating_mul(1024 * 1024);
+    let metadata = match is_regular_file_nofollow(&canonical) {
+        Some(metadata) => metadata,
+        None => return,
+    };
+    let max_bytes = config.scan.max_file_size_mb.saturating_mul(1024 * 1024);
     let size = metadata.len();
     if size == 0 || size > max_bytes {
         return;
@@ -254,26 +502,24 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
     let Some(engine) = engine else {
         return;
     };
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
     let now = Instant::now();
     {
         let mut processed = lock_mutex(&state.processed);
-        if let Some(last) = processed.get(path)
-            && now.saturating_duration_since(*last) < Duration::from_secs(5)
-        {
+        if !mark_processed(&mut processed, &canonical, modified_ns, size, now) {
             return;
-        }
-        processed.insert(path.to_path_buf(), now);
-        if processed.len() > 4096 {
-            processed.retain(|_, timestamp| {
-                now.saturating_duration_since(*timestamp) < Duration::from_secs(5)
-            });
         }
     }
     let scan_result = {
         let Ok(_thread_ref) = engine.thread_ref() else {
             return;
         };
-        engine.scan_file_with_config(path, &config.scan)
+        engine.scan_file_with_config(&canonical, &config.scan)
     };
     let Ok(result) = scan_result else {
         return;
@@ -281,16 +527,25 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
     if !result.infected {
         return;
     }
+    if is_regular_file_nofollow(&canonical).is_none() {
+        return;
+    }
     let signature = result.signature.unwrap_or_else(|| String::from("Unknown"));
     let quarantine = Quarantine::new(state.paths.quarantine_dir());
-    match quarantine.add(path, &signature) {
+    match quarantine.add(&canonical, &signature) {
         Ok(entry) => {
             let file_name = entry.file_name;
+            crate::logging::warn(format!(
+                "realtime quarantine: {} signature={} id={}",
+                canonical.display(),
+                signature,
+                entry.id
+            ));
             broadcast(
                 state,
                 ServerMessage::Realtime {
                     event: RealtimeEvent::Quarantined {
-                        path: path.to_path_buf(),
+                        path: canonical.clone(),
                         signature,
                         file_name: file_name.clone(),
                     },
@@ -301,15 +556,20 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
             }
         }
         Err(error) => {
-            let name = path
+            let name = canonical
                 .file_name()
                 .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+                .unwrap_or_else(|| canonical.display().to_string());
+            crate::logging::error(format!(
+                "realtime quarantine failed: {} signature={} error={error}",
+                canonical.display(),
+                signature
+            ));
             broadcast(
                 state,
                 ServerMessage::Realtime {
                     event: RealtimeEvent::QuarantineFailed {
-                        path: path.to_path_buf(),
+                        path: canonical.clone(),
                         signature,
                         error: error.to_string(),
                     },
@@ -327,12 +587,11 @@ fn debounce_loop(state: Arc<SharedState>, rx: Receiver<PathBuf>) {
     while !state.stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(path) => {
-                if pending.len() < MAX_PENDING_PATHS || pending.contains_key(&path) {
-                    if let Ok(metadata) = std::fs::metadata(&path)
-                        && metadata.is_file()
-                    {
-                        pending.insert(path, Instant::now() + Duration::from_millis(600));
-                    }
+                if (pending.len() < MAX_PENDING_PATHS || pending.contains_key(&path))
+                    && let Ok(metadata) = std::fs::metadata(&path)
+                    && metadata.is_file()
+                {
+                    pending.insert(path, Instant::now() + Duration::from_millis(600));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -382,10 +641,8 @@ fn load_engine(state: &Arc<SharedState>) {
             },
         );
         let mut last_percent: Option<u8> = None;
-        let result = ClamEngine::load_with_progress(
-            &config.database_path,
-            &config.scan,
-            &mut |fraction| {
+        let result =
+            ClamEngine::load_with_progress(&config.database_path, &config.scan, &mut |fraction| {
                 let percent = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let should_send = match last_percent {
                     Some(last) => percent.abs_diff(last) >= 2,
@@ -411,11 +668,16 @@ fn load_engine(state: &Arc<SharedState>) {
                         },
                     );
                 }
-            },
-        );
+            });
         match result {
             Ok(engine) => {
                 let info = engine.info().clone();
+                crate::logging::info(format!(
+                    "engine ready: clamav={} signatures={} database={}",
+                    info.clamav_version,
+                    info.signatures,
+                    info.database_path.display()
+                ));
                 let accepted = {
                     let mut engine_guard = lock_mutex(&state.engine);
                     let mut status_guard = lock_mutex(&state.engine_status);
@@ -439,6 +701,7 @@ fn load_engine(state: &Arc<SharedState>) {
             Err(error) => {
                 if state.engine_generation.load(Ordering::SeqCst) == generation {
                     let message = error.to_string();
+                    crate::logging::error(format!("engine unavailable: {message}"));
                     {
                         let mut status_guard = lock_mutex(&state.engine_status);
                         *status_guard = EngineStatusWire::Unavailable {
@@ -467,7 +730,7 @@ fn load_engine(state: &Arc<SharedState>) {
     }
 }
 
-fn handle_subscribe(state: &Arc<SharedState>, writer: &mut UnixStream) {
+fn handle_subscribe(state: &Arc<SharedState>, writer: &mut Stream) {
     let (tx, rx) = async_channel::bounded::<ServerMessage>(512);
     {
         let mut subscribers = lock_mutex(&state.subscribers);
@@ -489,6 +752,16 @@ fn handle_subscribe(state: &Arc<SharedState>, writer: &mut UnixStream) {
     };
     let mut failed = send_message(writer, &ServerMessage::Engine { status }).is_err();
     while !failed && !state.stop.load(Ordering::SeqCst) {
+        let subscribed = {
+            let subscribers = lock_mutex(&state.subscribers);
+            subscribers.iter().any(|sender| sender.same_channel(&tx))
+        };
+        if !subscribed {
+            break;
+        }
+        if writer.peer_closed() {
+            break;
+        }
         match rx.try_recv() {
             Ok(message) => {
                 if send_message(writer, &message).is_err() {
@@ -507,7 +780,7 @@ fn handle_subscribe(state: &Arc<SharedState>, writer: &mut UnixStream) {
 
 fn handle_scan(
     state: &Arc<SharedState>,
-    writer: &mut UnixStream,
+    writer: &mut Stream,
     id: String,
     targets: Vec<PathBuf>,
     config: ScanConfig,
@@ -543,28 +816,38 @@ fn handle_scan(
     match engine {
         Some(engine) => {
             let workers = lock_mutex(&state.config).scan_threads.clamp(1, 32) as usize;
-            scan_with_engine_parallel(
-                &engine,
-                &targets,
-                &config,
-                &cancel,
-                workers,
-                &mut |event| {
-                    if write_failed {
+            scan_with_engine_parallel(&engine, &targets, &config, &cancel, workers, &mut |event| {
+                if let ScanEvent::Finished { report } = &event {
+                    let store = HistoryStore::new(state.paths.history_file());
+                    if let Err(error) = store.append(report) {
+                        crate::logging::error(format!(
+                            "history append failed for scan {}: {error}",
+                            report.id
+                        ));
+                    }
+                    crate::logging::info(format!(
+                        "scan finished: id={} status={:?} files={} errors={} detections={}",
+                        report.id,
+                        report.status,
+                        report.files_scanned,
+                        report.errors,
+                        report.detections.len()
+                    ));
+                }
+                if write_failed {
+                    return;
+                }
+                if matches!(event, ScanEvent::Progress { .. }) {
+                    if last_progress.elapsed() < Duration::from_millis(100) {
                         return;
                     }
-                    if matches!(event, ScanEvent::Progress { .. }) {
-                        if last_progress.elapsed() < Duration::from_millis(100) {
-                            return;
-                        }
-                        last_progress = Instant::now();
-                    }
-                    if send_message(writer, &ServerMessage::Scan { event }).is_err() {
-                        write_failed = true;
-                        cancel.store(true, Ordering::SeqCst);
-                    }
-                },
-            );
+                    last_progress = Instant::now();
+                }
+                if send_message(writer, &ServerMessage::Scan { event }).is_err() {
+                    write_failed = true;
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            });
         }
         None => {
             let _ = send_message(
@@ -577,7 +860,7 @@ fn handle_scan(
     }
 }
 
-fn handle_cancel(state: &SharedState, writer: &mut UnixStream, id: &str) {
+fn handle_cancel(state: &SharedState, writer: &mut Stream, id: &str) {
     let found = {
         let guard = lock_mutex(&state.current_scan);
         match guard.as_ref() {
@@ -598,14 +881,9 @@ fn handle_cancel(state: &SharedState, writer: &mut UnixStream, id: &str) {
     let _ = send_message(writer, &message);
 }
 
-fn handle_update(state: &Arc<SharedState>, writer: &mut UnixStream) {
+fn handle_update(state: &Arc<SharedState>, writer: &mut Stream) {
     if state.updating.swap(true, Ordering::SeqCst) {
-        let _ = send_message(
-            writer,
-            &ServerMessage::Error {
-                message: String::from("update is already running"),
-            },
-        );
+        send_error(writer, "update is already running");
         return;
     }
     let _guard = FlagGuard(&state.updating);
@@ -613,8 +891,18 @@ fn handle_update(state: &Arc<SharedState>, writer: &mut UnixStream) {
         let guard = lock_mutex(&state.config);
         guard.database_path.clone()
     };
+    crate::logging::info(format!(
+        "database update started: {}",
+        database_path.display()
+    ));
     let mut write_failed = false;
     let result = update_databases(&database_path, &mut |progress| {
+        broadcast(
+            state,
+            ServerMessage::UpdateProgress {
+                progress: progress.clone(),
+            },
+        );
         if write_failed {
             return;
         }
@@ -622,43 +910,271 @@ fn handle_update(state: &Arc<SharedState>, writer: &mut UnixStream) {
             write_failed = true;
         }
     });
-    let reload = result.is_ok();
+    *lock_mutex(&state.last_update_check) = Some(Utc::now());
+    let changed = result.as_ref().is_ok_and(|outcome| outcome.updated);
+    let wire_result = result
+        .as_ref()
+        .map(|outcome| outcome.clone())
+        .map_err(|error| error.to_string());
+    match &result {
+        Ok(outcome) => crate::logging::info(format!(
+            "database update finished: updated={} signatures={:?} message={}",
+            outcome.updated, outcome.signatures, outcome.message
+        )),
+        Err(error) => crate::logging::error(format!("database update failed: {error}")),
+    }
     let message = ServerMessage::UpdateFinished {
-        result: result.map_err(|error| error.to_string()),
+        result: wire_result,
     };
+    broadcast(state, message.clone());
     let _ = send_message(writer, &message);
-    if reload {
+    if changed {
         let state = state.clone();
         std::thread::spawn(move || load_engine(&state));
     }
 }
 
-fn handle_set_config(state: &Arc<SharedState>, writer: &mut UnixStream, new_config: DaemonConfig) {
-    let mut new_config = new_config;
-    new_config.scan = new_config.scan.sanitized();
-    let (engine_changed, realtime_changed, pool_changed) = {
-        let mut guard = lock_mutex(&state.config);
-        let old = std::mem::replace(&mut *guard, new_config.clone());
-        (
-            old.engine_differs(&new_config),
-            old.realtime_protection != new_config.realtime_protection,
-            old.realtime_threads != new_config.realtime_threads,
-        )
-    };
-    if realtime_changed {
-        apply_watcher(state);
+fn handle_set_config(state: &Arc<SharedState>, writer: &mut Stream, new_config: DaemonConfig) {
+    apply_config(state, new_config);
+    let _ = send_message(writer, &ServerMessage::Ack);
+}
+
+fn handle_get_settings(state: &SharedState, writer: &mut Stream) {
+    match SettingsStore::new(state.paths.settings_file()).load() {
+        Ok(settings) => {
+            let _ = send_message(writer, &ServerMessage::Settings { settings });
+        }
+        Err(error) => {
+            crate::logging::error(format!("settings load failed: {error}"));
+            send_error(writer, format!("settings load failed: {error}"));
+        }
     }
-    if pool_changed {
-        start_realtime_pool(state);
+}
+
+fn handle_save_settings(state: &Arc<SharedState>, writer: &mut Stream, settings: AppSettings) {
+    let settings = sanitize_settings(settings);
+    if let Err(error) = SettingsStore::new(state.paths.settings_file()).save(&settings) {
+        crate::logging::error(format!("settings save failed: {error}"));
+        send_error(writer, format!("settings save failed: {error}"));
+        return;
     }
-    if engine_changed {
-        let state = state.clone();
-        std::thread::spawn(move || load_engine(&state));
+    let database_path = resolve_database_path(&settings);
+    let config = DaemonConfig::from_settings(&settings, database_path);
+    apply_config(state, config);
+    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustyclamd"));
+    if let Err(error) = crate::autostart::set_enabled(&program, "", settings.autostart) {
+        crate::logging::error(format!("autostart sync failed: {error}"));
+        send_error(writer, format!("autostart sync failed: {error}"));
+        return;
     }
     let _ = send_message(writer, &ServerMessage::Ack);
 }
 
-fn handle_connection(state: Arc<SharedState>, stream: UnixStream) {
+fn handle_quarantine_list(state: &SharedState, writer: &mut Stream) {
+    let quarantine = Quarantine::new(state.paths.quarantine_dir());
+    match quarantine.list() {
+        Ok(entries) => {
+            let _ = send_message(writer, &ServerMessage::QuarantineList { entries });
+        }
+        Err(error) => {
+            crate::logging::error(format!("quarantine list failed: {error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_quarantine_add(
+    state: &SharedState,
+    writer: &mut Stream,
+    path: PathBuf,
+    signature: String,
+) {
+    let quarantine = Quarantine::new(state.paths.quarantine_dir());
+    match quarantine.add(&path, &signature) {
+        Ok(entry) => {
+            let _ = send_message(writer, &ServerMessage::QuarantineAdded { entry });
+        }
+        Err(error) => {
+            crate::logging::error(format!(
+                "quarantine add failed: {} error={error}",
+                path.display()
+            ));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_quarantine_restore(state: &SharedState, writer: &mut Stream, id: &str) {
+    let quarantine = Quarantine::new(state.paths.quarantine_dir());
+    match quarantine.restore(id) {
+        Ok(path) => {
+            let _ = send_message(writer, &ServerMessage::QuarantineRestored { path });
+        }
+        Err(error) => {
+            crate::logging::error(format!("quarantine restore failed: id={id} error={error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_quarantine_delete(state: &SharedState, writer: &mut Stream, id: &str) {
+    let quarantine = Quarantine::new(state.paths.quarantine_dir());
+    match quarantine.delete(id) {
+        Ok(()) => {
+            let _ = send_message(writer, &ServerMessage::Ack);
+        }
+        Err(error) => {
+            crate::logging::error(format!("quarantine delete failed: id={id} error={error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_history_list(state: &SharedState, writer: &mut Stream) {
+    match HistoryStore::new(state.paths.history_file()).load() {
+        Ok(reports) => {
+            let _ = send_message(writer, &ServerMessage::History { reports });
+        }
+        Err(error) => {
+            crate::logging::error(format!("history load failed: {error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_history_delete(state: &SharedState, writer: &mut Stream, id: &str) {
+    match HistoryStore::new(state.paths.history_file()).remove(id) {
+        Ok(()) => {
+            let _ = send_message(writer, &ServerMessage::Ack);
+        }
+        Err(error) => {
+            crate::logging::error(format!("history delete failed: id={id} error={error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn handle_history_clear(state: &SharedState, writer: &mut Stream) {
+    match HistoryStore::new(state.paths.history_file()).clear() {
+        Ok(()) => {
+            let _ = send_message(writer, &ServerMessage::Ack);
+        }
+        Err(error) => {
+            crate::logging::error(format!("history clear failed: {error}"));
+            send_error(writer, error.to_string());
+        }
+    }
+}
+
+fn scan_single_path(state: &SharedState, path: &Path, config: Option<ScanConfig>) -> Verdict {
+    let engine = { lock_mutex(&state.engine).clone() };
+    let Some(engine) = engine else {
+        return Verdict {
+            infected: false,
+            signature: None,
+            error: Some(String::from("engine is not ready")),
+        };
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Verdict {
+                infected: false,
+                signature: None,
+                error: Some(format!("{}: {error}", path.display())),
+            };
+        }
+    };
+    if !metadata.is_file() {
+        return Verdict {
+            infected: false,
+            signature: None,
+            error: Some(format!("not a regular file: {}", path.display())),
+        };
+    }
+    let scan_config = config
+        .unwrap_or_else(|| {
+            let guard = lock_mutex(&state.config);
+            guard.scan.clone()
+        })
+        .sanitized();
+    let result = match engine.thread_ref() {
+        Ok(thread_ref) => {
+            let result = engine.scan_file_with_config(path, &scan_config);
+            drop(thread_ref);
+            result
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(result) => Verdict {
+            infected: result.infected,
+            signature: result.signature,
+            error: None,
+        },
+        Err(error) => Verdict {
+            infected: false,
+            signature: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+fn handle_scan_path(
+    state: &SharedState,
+    writer: &mut Stream,
+    path: PathBuf,
+    config: Option<ScanConfig>,
+) {
+    let verdict = scan_single_path(state, &path, config);
+    let _ = send_message(writer, &ServerMessage::Verdict { verdict });
+}
+
+fn handle_system_reports(writer: &mut Stream) {
+    let directory = std::env::var_os("RUSTYCLAM_HELPER_REPORTS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(HELPER_REPORTS_DEFAULT));
+    let mut reports = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.len() > MAX_REPORT_BYTES
+            {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut data = String::new();
+            if file
+                .take(MAX_REPORT_BYTES + 1)
+                .read_to_string(&mut data)
+                .is_err()
+                || data.len() as u64 > MAX_REPORT_BYTES
+            {
+                continue;
+            }
+            let Ok(report) = serde_json::from_str::<ScanReport>(&data) else {
+                continue;
+            };
+            reports.push(report);
+        }
+    }
+    reports.sort_by_key(|report| std::cmp::Reverse(report.finished_at));
+    reports.truncate(MAX_REPORTS);
+    let _ = send_message(writer, &ServerMessage::Reports { reports });
+}
+
+fn handle_connection(state: Arc<SharedState>, stream: Stream) {
     let reader_stream = match stream.try_clone() {
         Ok(stream) => stream,
         Err(_) => return,
@@ -666,7 +1182,7 @@ fn handle_connection(state: Arc<SharedState>, stream: UnixStream) {
     let mut reader = BufReader::new(reader_stream);
     let mut writer = stream;
     let _ = writer.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = writer.set_write_timeout(Some(SOCKET_TIMEOUT));
+    let _ = writer.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
     let mut line = String::new();
     let read_result = {
         let mut limited = (&mut reader).take(MAX_REQUEST_BYTES + 1);
@@ -675,12 +1191,7 @@ fn handle_connection(state: Arc<SharedState>, stream: UnixStream) {
     match read_result {
         Ok(0) => return,
         Ok(bytes) if bytes as u64 > MAX_REQUEST_BYTES => {
-            let _ = send_message(
-                &mut writer,
-                &ServerMessage::Error {
-                    message: String::from("request is too large"),
-                },
-            );
+            send_error(&mut writer, "request is too large");
             return;
         }
         Ok(_) => {}
@@ -689,22 +1200,19 @@ fn handle_connection(state: Arc<SharedState>, stream: UnixStream) {
     let request: Request = match serde_json::from_str(line.trim()) {
         Ok(request) => request,
         Err(error) => {
-            let _ = send_message(
-                &mut writer,
-                &ServerMessage::Error {
-                    message: error.to_string(),
-                },
-            );
+            crate::logging::warn(format!("invalid request: {error}"));
+            send_error(&mut writer, error.to_string());
             return;
         }
     };
     match request {
         Request::Status => {
-            let status = {
+            let engine = {
                 let guard = lock_mutex(&state.engine_status);
                 guard.clone()
             };
-            let _ = send_message(&mut writer, &ServerMessage::Engine { status });
+            let system = build_system_status(&state);
+            let _ = send_message(&mut writer, &ServerMessage::Status { engine, system });
         }
         Request::Subscribe => handle_subscribe(&state, &mut writer),
         Request::Scan {
@@ -715,13 +1223,30 @@ fn handle_connection(state: Arc<SharedState>, stream: UnixStream) {
         Request::Cancel { id } => handle_cancel(&state, &mut writer, &id),
         Request::Update => handle_update(&state, &mut writer),
         Request::SetConfig { config } => handle_set_config(&state, &mut writer, config),
+        Request::GetSettings => handle_get_settings(&state, &mut writer),
+        Request::SaveSettings { settings } => handle_save_settings(&state, &mut writer, settings),
+        Request::QuarantineList => handle_quarantine_list(&state, &mut writer),
+        Request::QuarantineAdd { path, signature } => {
+            handle_quarantine_add(&state, &mut writer, path, signature);
+        }
+        Request::QuarantineRestore { id } => handle_quarantine_restore(&state, &mut writer, &id),
+        Request::QuarantineDelete { id } => handle_quarantine_delete(&state, &mut writer, &id),
+        Request::HistoryList => handle_history_list(&state, &mut writer),
+        Request::HistoryDelete { id } => handle_history_delete(&state, &mut writer, &id),
+        Request::HistoryClear => handle_history_clear(&state, &mut writer),
+        Request::ScanPath { path, config } => handle_scan_path(&state, &mut writer, path, config),
+        Request::SystemReports => handle_system_reports(&mut writer),
     }
 }
 
-fn accept_loop(listener: UnixListener, state: Arc<SharedState>) {
+fn accept_loop(listener: Listener, state: Arc<SharedState>) {
     while !state.stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok(stream) => {
+                if !stream.peer_authorized() {
+                    drop(stream);
+                    continue;
+                }
                 if state.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     state.connections.fetch_sub(1, Ordering::SeqCst);
                     drop(stream);
@@ -759,16 +1284,103 @@ fn acquire_instance_lock(socket_path: &Path) -> io::Result<std::fs::File> {
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    use std::os::unix::io::AsRawFd;
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if ret != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "daemon is already running",
-        ));
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "daemon is already running",
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
-    let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    let _ = set_mode(&lock_path, 0o600);
     Ok(file)
+}
+
+fn auto_update_due(state: &SharedState, config: &DaemonConfig, now: DateTime<Utc>) -> bool {
+    if !config.auto_update {
+        return false;
+    }
+    let interval_secs = u64::from(config.update_interval_hours.clamp(1, 168)) * 3600;
+    let last = *lock_mutex(&state.last_update_check);
+    if let Some(last) = last {
+        let elapsed = now.signed_duration_since(last).num_seconds().max(0) as u64;
+        return elapsed >= interval_secs;
+    }
+    match database_age_secs(&config.database_path) {
+        Some(age) => age >= interval_secs,
+        None => true,
+    }
+}
+
+fn try_auto_update(state: &Arc<SharedState>) {
+    if state.updating.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _guard = FlagGuard(&state.updating);
+    let database_path = {
+        let guard = lock_mutex(&state.config);
+        guard.database_path.clone()
+    };
+    crate::logging::info(format!("auto-update started: {}", database_path.display()));
+    let result = update_databases(&database_path, &mut |progress| {
+        broadcast(state, ServerMessage::UpdateProgress { progress });
+    });
+    *lock_mutex(&state.last_update_check) = Some(Utc::now());
+    let changed = result.as_ref().is_ok_and(|outcome| outcome.updated);
+    match &result {
+        Ok(outcome) => crate::logging::info(format!(
+            "auto-update finished: updated={} signatures={:?} message={}",
+            outcome.updated, outcome.signatures, outcome.message
+        )),
+        Err(error) => crate::logging::warn(format!("auto-update failed: {error}")),
+    }
+    let wire_result = result
+        .as_ref()
+        .map(|outcome| outcome.clone())
+        .map_err(|error| error.to_string());
+    broadcast(
+        state,
+        ServerMessage::UpdateFinished {
+            result: wire_result,
+        },
+    );
+    if changed {
+        let state = state.clone();
+        std::thread::spawn(move || load_engine(&state));
+    }
+}
+
+fn auto_update_loop(state: Arc<SharedState>) {
+    let mut waiting_initial_engine = true;
+    while !state.stop.load(Ordering::SeqCst) {
+        if waiting_initial_engine {
+            let resolved = {
+                let status = lock_mutex(&state.engine_status);
+                !matches!(&*status, EngineStatusWire::Loading { .. })
+            };
+            if resolved {
+                waiting_initial_engine = false;
+            } else {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+        let config = {
+            let guard = lock_mutex(&state.config);
+            guard.clone()
+        };
+        if auto_update_due(&state, &config, Utc::now()) && !state.updating.load(Ordering::SeqCst) {
+            try_auto_update(&state);
+        }
+        let mut waited = Duration::ZERO;
+        while waited < AUTO_UPDATE_POLL && !state.stop.load(Ordering::SeqCst) {
+            let step = Duration::from_secs(1);
+            std::thread::sleep(step);
+            waited += step;
+        }
+    }
 }
 
 pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
@@ -781,6 +1393,7 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
     } = options;
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
+        set_mode(parent, 0o700)?;
     }
     let instance_lock = acquire_instance_lock(&socket_path)?;
     match std::fs::remove_file(&socket_path) {
@@ -788,8 +1401,8 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = Listener::bind(&socket_path)?;
+    set_mode(&socket_path, 0o600)?;
     listener.set_nonblocking(true)?;
     let (watch_tx, watch_rx) = std::sync::mpsc::sync_channel::<PathBuf>(WATCH_QUEUE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
@@ -813,7 +1426,9 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
         reloading: AtomicBool::new(false),
         reload_again: AtomicBool::new(false),
         updating: AtomicBool::new(false),
+        last_update_check: Mutex::new(None),
     });
+    crate::logging::info(format!("daemon listening: {}", socket_path.display()));
     apply_watcher(&state);
     start_realtime_pool(&state);
     {
@@ -828,6 +1443,10 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
         let state = state.clone();
         std::thread::spawn(move || debounce_loop(state, watch_rx));
     }
+    {
+        let state = state.clone();
+        std::thread::spawn(move || auto_update_loop(state));
+    }
     Ok(ServerHandle {
         socket_path,
         stop,
@@ -836,21 +1455,28 @@ pub fn serve(options: DaemonOptions) -> io::Result<ServerHandle> {
 }
 
 pub fn run_daemon() -> io::Result<()> {
-    let paths = AppPaths::discover().map_err(io::Error::other)?;
+    let paths = AppPaths::discover()
+        .ok_or_else(|| io::Error::other("could not determine application directories"))?;
     paths.ensure_dirs().map_err(io::Error::other)?;
-    let settings = SettingsStore::new(paths.settings_file())
-        .load()
-        .unwrap_or_default();
-    let database_path = settings
-        .database_path
-        .clone()
-        .unwrap_or_else(default_database_path);
+    let settings = match SettingsStore::new(paths.settings_file()).load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            crate::logging::warn(format!("settings load failed, using defaults: {error}"));
+            AppSettings::default()
+        }
+    };
+    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustyclamd"));
+    if let Err(error) = crate::autostart::set_enabled(&program, "", settings.autostart) {
+        crate::logging::warn(format!("autostart sync failed: {error}"));
+    }
+    let database_path = resolve_database_path(&settings);
     let config = DaemonConfig::from_settings(&settings, database_path);
     let watch_paths = realtime_watch_targets();
     let socket = paths.socket_path();
     if crate::client::is_running(&socket) {
         return Ok(());
     }
+    crate::logging::info(format!("rustyclamd starting: socket={}", socket.display()));
     let language = config.language;
     let handle = serve(DaemonOptions {
         paths,
@@ -869,15 +1495,49 @@ pub fn run_daemon() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ServerMessage};
-    use rustyclam_core::{AppPaths, Language, Quarantine, ScanConfig, ScanEvent, ScanStatus, default_database_path};
+    use crate::protocol::{
+        AppSettings, DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ScanReport,
+        ScanSettings, ServerMessage, ThemeMode,
+    };
+    use chrono::{TimeZone, Utc};
+    use rustyclam_core::{
+        AppPaths, HistoryStore, Language, Quarantine, ScanConfig, ScanEvent, ScanStatus,
+        default_database_path, max_threads,
+    };
+    use std::ffi::OsString;
     use std::io::BufReader;
-    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    const EICAR: &[u8] =
-        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            EnvGuard { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -898,10 +1558,12 @@ mod tests {
             language: Language::Ru,
             scan_threads: 4,
             realtime_threads: 2,
+            auto_update: false,
+            update_interval_hours: 24,
         }
     }
 
-    fn connect_subscribed(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
+    fn connect_subscribed(socket: &Path) -> (Stream, BufReader<Stream>) {
         let mut stream = crate::client::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_millis(250)))
@@ -912,7 +1574,7 @@ mod tests {
     }
 
     fn read_until<F>(
-        reader: &mut BufReader<UnixStream>,
+        reader: &mut BufReader<Stream>,
         deadline: Instant,
         mut predicate: F,
     ) -> ServerMessage
@@ -942,7 +1604,7 @@ mod tests {
         }
     }
 
-    fn wait_ready(reader: &mut BufReader<UnixStream>) {
+    fn wait_ready(reader: &mut BufReader<Stream>) {
         let deadline = Instant::now() + Duration::from_secs(120);
         read_until(reader, deadline, |message| match message {
             ServerMessage::Engine {
@@ -953,6 +1615,25 @@ mod tests {
             } => panic!("engine unavailable: {message}"),
             _ => false,
         });
+    }
+
+    fn sample_report(id: &str, finished_secs: i64) -> ScanReport {
+        let timestamp = Utc.timestamp_opt(finished_secs, 0).unwrap();
+        ScanReport {
+            id: id.to_string(),
+            started_at: timestamp,
+            finished_at: timestamp,
+            duration_ms: 10,
+            targets: vec![PathBuf::from("/tmp")],
+            files_scanned: 1,
+            bytes_scanned: 5,
+            detections: Vec::new(),
+            errors: 0,
+            status: ScanStatus::Clean,
+            engine_version: String::from("1.0"),
+            database_version: String::from("1"),
+            signatures: 1,
+        }
     }
 
     #[test]
@@ -1014,14 +1695,59 @@ mod tests {
             panic!("expected finished event");
         };
         assert_eq!(report.status, ScanStatus::ThreatsFound);
-        assert!(detected
-            .iter()
-            .any(|detection| detection.path == eicar
-                && detection.signature == "Eicar-Test-Signature"));
-        assert!(Quarantine::new(paths.quarantine_dir())
-            .list()
-            .unwrap()
-            .is_empty());
+        let report_id = report.id.clone();
+        assert!(
+            detected.iter().any(|detection| detection.path == eicar
+                && detection.signature == "Eicar-Test-Signature")
+        );
+        assert!(
+            Quarantine::new(paths.quarantine_dir())
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+
+        let history = crate::client::request_once(&socket, &Request::HistoryList).unwrap();
+        match history {
+            ServerMessage::History { reports } => {
+                assert!(reports.iter().any(|item| item.id == report_id));
+            }
+            other => panic!("unexpected history response: {other:?}"),
+        }
+
+        let verdict = crate::client::request_once(
+            &socket,
+            &Request::ScanPath {
+                path: eicar.clone(),
+                config: None,
+            },
+        )
+        .unwrap();
+        match verdict {
+            ServerMessage::Verdict { verdict } => {
+                assert!(verdict.infected);
+                assert_eq!(verdict.signature.as_deref(), Some("Eicar-Test-Signature"));
+                assert_eq!(verdict.error, None);
+            }
+            other => panic!("unexpected verdict response: {other:?}"),
+        }
+
+        let missing = crate::client::request_once(
+            &socket,
+            &Request::ScanPath {
+                path: root.join("missing-file"),
+                config: Some(ScanConfig::default()),
+            },
+        )
+        .unwrap();
+        match missing {
+            ServerMessage::Verdict { verdict } => {
+                assert!(!verdict.infected);
+                assert!(verdict.error.is_some());
+            }
+            other => panic!("unexpected verdict response: {other:?}"),
+        }
+
         handle.stop();
         std::thread::sleep(Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(&root);
@@ -1075,13 +1801,521 @@ mod tests {
         assert_eq!(file_name, "eicar.com");
         assert!(!eicar.exists());
         let entries = Quarantine::new(paths.quarantine_dir()).list().unwrap();
-        assert!(entries
-            .iter()
-            .any(|entry| entry.original_path == eicar
-                && entry.signature == "Eicar-Test-Signature"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.original_path == eicar
+                    && entry.signature == "Eicar-Test-Signature")
+        );
+
+        let env_lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", root.join("xdg-config"));
+        let settings = AppSettings {
+            autostart: false,
+            auto_update: false,
+            realtime_protection: true,
+            update_interval_hours: 24,
+            scan: ScanSettings {
+                exclude_paths: vec![downloads.clone()],
+                ..ScanSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let saved =
+            crate::client::request_once(&socket, &Request::SaveSettings { settings }).unwrap();
+        assert!(matches!(saved, ServerMessage::Ack));
+        drop(_env);
+        drop(env_lock);
+
+        let second = downloads.join("eicar2.com");
+        std::fs::write(&second, EICAR).unwrap();
+        std::thread::sleep(Duration::from_millis(1800));
+        assert!(second.exists());
+        assert_eq!(
+            Quarantine::new(paths.quarantine_dir())
+                .list()
+                .unwrap()
+                .len(),
+            1
+        );
+
         handle.stop();
         std::thread::sleep(Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_flow_via_socket() {
+        let root = temp_root("quarantine");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+
+        let file = root.join("eicar.com");
+        std::fs::write(&file, EICAR).unwrap();
+
+        let listed = crate::client::request_once(&socket, &Request::QuarantineList).unwrap();
+        match listed {
+            ServerMessage::QuarantineList { entries } => assert!(entries.is_empty()),
+            other => panic!("unexpected list response: {other:?}"),
+        }
+        let added = crate::client::request_once(
+            &socket,
+            &Request::QuarantineAdd {
+                path: file.clone(),
+                signature: String::from("Eicar-Test-Signature"),
+            },
+        )
+        .unwrap();
+        let entry = match added {
+            ServerMessage::QuarantineAdded { entry } => entry,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+        assert_eq!(entry.original_path, file);
+        assert_eq!(entry.signature, "Eicar-Test-Signature");
+        assert!(!file.exists());
+
+        let listed = crate::client::request_once(&socket, &Request::QuarantineList).unwrap();
+        match listed {
+            ServerMessage::QuarantineList { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].id, entry.id);
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+
+        let restored = crate::client::request_once(
+            &socket,
+            &Request::QuarantineRestore {
+                id: entry.id.clone(),
+            },
+        )
+        .unwrap();
+        match restored {
+            ServerMessage::QuarantineRestored { path } => {
+                assert_eq!(path, file);
+                assert_eq!(std::fs::read(&file).unwrap(), EICAR);
+            }
+            other => panic!("unexpected restore response: {other:?}"),
+        }
+
+        let readded = crate::client::request_once(
+            &socket,
+            &Request::QuarantineAdd {
+                path: file.clone(),
+                signature: String::from("Sig"),
+            },
+        )
+        .unwrap();
+        let second = match readded {
+            ServerMessage::QuarantineAdded { entry } => entry,
+            other => panic!("unexpected add response: {other:?}"),
+        };
+        let deleted = crate::client::request_once(
+            &socket,
+            &Request::QuarantineDelete {
+                id: second.id.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(deleted, ServerMessage::Ack));
+        let listed = crate::client::request_once(&socket, &Request::QuarantineList).unwrap();
+        match listed {
+            ServerMessage::QuarantineList { entries } => assert!(entries.is_empty()),
+            other => panic!("unexpected list response: {other:?}"),
+        }
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_delete_and_clear_via_socket() {
+        let root = temp_root("history");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let store = HistoryStore::new(paths.history_file());
+        store.append(&sample_report("first", 100)).unwrap();
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+
+        let listed = crate::client::request_once(&socket, &Request::HistoryList).unwrap();
+        match listed {
+            ServerMessage::History { reports } => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].id, "first");
+            }
+            other => panic!("unexpected history response: {other:?}"),
+        }
+        let deleted = crate::client::request_once(
+            &socket,
+            &Request::HistoryDelete {
+                id: String::from("first"),
+            },
+        )
+        .unwrap();
+        assert!(matches!(deleted, ServerMessage::Ack));
+        let missing = crate::client::request_once(
+            &socket,
+            &Request::HistoryDelete {
+                id: String::from("first"),
+            },
+        )
+        .unwrap();
+        assert!(matches!(missing, ServerMessage::Error { .. }));
+
+        store.append(&sample_report("a", 200)).unwrap();
+        store.append(&sample_report("b", 300)).unwrap();
+        let cleared = crate::client::request_once(&socket, &Request::HistoryClear).unwrap();
+        assert!(matches!(cleared, ServerMessage::Ack));
+        let listed = crate::client::request_once(&socket, &Request::HistoryList).unwrap();
+        match listed {
+            ServerMessage::History { reports } => assert!(reports.is_empty()),
+            other => panic!("unexpected history response: {other:?}"),
+        }
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_get_and_save_roundtrip() {
+        let root = temp_root("settings");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+
+        let initial = crate::client::request_once(&socket, &Request::GetSettings).unwrap();
+        let mut settings = match initial {
+            ServerMessage::Settings { settings } => settings,
+            other => panic!("unexpected settings response: {other:?}"),
+        };
+        assert_eq!(settings.scan.max_file_size_mb, 100);
+        settings.language = Language::En;
+        settings.theme = ThemeMode::Dark;
+        settings.autostart = false;
+        settings.auto_update = false;
+        settings.scan_threads = 0;
+        settings.realtime_threads = 999;
+        settings.update_interval_hours = 500;
+        settings.scan.max_file_size_mb = 0;
+        settings.scan.exclude_paths = vec![root.join("skip")];
+
+        let env_lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", root.join("xdg-config"));
+        let saved =
+            crate::client::request_once(&socket, &Request::SaveSettings { settings }).unwrap();
+        assert!(matches!(saved, ServerMessage::Ack));
+        drop(_env);
+        drop(env_lock);
+
+        let after = crate::client::request_once(&socket, &Request::GetSettings).unwrap();
+        let loaded = match after {
+            ServerMessage::Settings { settings } => settings,
+            other => panic!("unexpected settings response: {other:?}"),
+        };
+        assert_eq!(loaded.language, Language::En);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(!loaded.autostart);
+        assert!(!loaded.auto_update);
+        assert_eq!(loaded.scan_threads, 1);
+        assert_eq!(loaded.realtime_threads, max_threads());
+        assert_eq!(loaded.update_interval_hours, 168);
+        assert_eq!(loaded.scan.max_file_size_mb, 1);
+        assert_eq!(loaded.scan.exclude_paths, vec![root.join("skip")]);
+        assert!(
+            !root
+                .join("xdg-config/autostart/rustyclamd.desktop")
+                .exists()
+        );
+
+        let status = crate::client::request_once(&socket, &Request::Status).unwrap();
+        match status {
+            ServerMessage::Status { system, .. } => {
+                assert!(!system.auto_update);
+                assert_eq!(system.update_interval_hours, 168);
+            }
+            other => panic!("unexpected status response: {other:?}"),
+        }
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unavailable_database_reports_status_and_verdict_error() {
+        let root = temp_root("unavailable");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.socket_path();
+        let config = DaemonConfig {
+            database_path: root.join("missing-database"),
+            ..base_config(false)
+        };
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config,
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+
+        let env_lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::set("RUSTYCLAM_HELPER_ACTIVE", root.join("no-helper.active"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let message = crate::client::request_once(&socket, &Request::Status).unwrap();
+            match message {
+                ServerMessage::Status {
+                    engine: EngineStatusWire::Unavailable { .. },
+                    system,
+                } => {
+                    assert!(!system.helper_active);
+                    break;
+                }
+                ServerMessage::Status { .. } if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => panic!("unexpected status response: {other:?}"),
+            }
+        }
+        let verdict = crate::client::request_once(
+            &socket,
+            &Request::ScanPath {
+                path: root.join("any-file"),
+                config: None,
+            },
+        )
+        .unwrap();
+        match verdict {
+            ServerMessage::Verdict { verdict } => {
+                assert!(!verdict.infected);
+                assert!(verdict.error.is_some());
+            }
+            other => panic!("unexpected verdict response: {other:?}"),
+        }
+        drop(_env);
+        drop(env_lock);
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_reports_lists_json_files() {
+        let root = temp_root("reports");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let reports_dir = root.join("reports");
+        std::fs::create_dir_all(&reports_dir).unwrap();
+        std::fs::write(
+            reports_dir.join("old.json"),
+            serde_json::to_vec(&sample_report("old", 100)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            reports_dir.join("new.json"),
+            serde_json::to_vec(&sample_report("new", 200)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(reports_dir.join("broken.json"), b"{ not json").unwrap();
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+
+        let env_lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::set("RUSTYCLAM_HELPER_REPORTS", &reports_dir);
+        let message = crate::client::request_once(&socket, &Request::SystemReports).unwrap();
+        drop(_env);
+        drop(env_lock);
+        match message {
+            ServerMessage::Reports { reports } => {
+                let ids: Vec<&str> = reports.iter().map(|report| report.id.as_str()).collect();
+                assert_eq!(ids, vec!["new", "old"]);
+            }
+            other => panic!("unexpected reports response: {other:?}"),
+        }
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn minimal_state(name: &str) -> (Arc<SharedState>, PathBuf) {
+        let root = temp_root(name);
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.socket_path();
+        let (watch_tx, _watch_rx) = std::sync::mpsc::sync_channel(1);
+        let state = Arc::new(SharedState {
+            paths,
+            socket_path: socket,
+            config: Mutex::new(base_config(false)),
+            engine: Mutex::new(None),
+            engine_status: Mutex::new(EngineStatusWire::Loading { percent: None }),
+            subscribers: Mutex::new(Vec::new()),
+            current_scan: Mutex::new(None),
+            engine_generation: AtomicU64::new(0),
+            watch: Mutex::new(None),
+            watch_paths: Vec::new(),
+            watch_tx,
+            realtime_tx: Mutex::new(None),
+            processed: Mutex::new(HashMap::new()),
+            notify: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            connections: AtomicUsize::new(0),
+            reloading: AtomicBool::new(false),
+            reload_again: AtomicBool::new(false),
+            updating: AtomicBool::new(false),
+            last_update_check: Mutex::new(None),
+        });
+        (state, root)
+    }
+
+    #[test]
+    fn subscriber_exits_when_client_disconnects() {
+        let (state, root) = minimal_state("subscribe-disconnect");
+        let socket = state.socket_path.clone();
+        let listener = Listener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_state = state.clone();
+        let handle = std::thread::spawn(move || {
+            if let Ok(server_stream) = listener.accept() {
+                let mut writer = server_stream;
+                handle_subscribe(&thread_state, &mut writer);
+            }
+            let _ = done_tx.send(());
+        });
+        let client = crate::client::connect(&socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let message = crate::client::read_message(&mut reader).unwrap().unwrap();
+        assert!(matches!(message, ServerMessage::Engine { .. }));
+        assert_eq!(lock_mutex(&state.subscribers).len(), 1);
+        drop(reader);
+        drop(client);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("subscriber did not exit after disconnect");
+        handle.join().unwrap();
+        assert!(lock_mutex(&state.subscribers).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn subscriber_exits_when_removed_from_registry() {
+        let (state, root) = minimal_state("subscribe-remove");
+        let socket = state.socket_path.clone();
+        let listener = Listener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_state = state.clone();
+        let handle = std::thread::spawn(move || {
+            if let Ok(server_stream) = listener.accept() {
+                let mut writer = server_stream;
+                handle_subscribe(&thread_state, &mut writer);
+            }
+            let _ = done_tx.send(());
+        });
+        let client = crate::client::connect(&socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let message = crate::client::read_message(&mut reader).unwrap().unwrap();
+        assert!(matches!(message, ServerMessage::Engine { .. }));
+        lock_mutex(&state.subscribers).clear();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("subscriber did not exit after removal");
+        handle.join().unwrap();
+        drop(reader);
+        drop(client);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn processed_dedup_tracks_file_changes_and_bounds_size() {
+        let mut processed = HashMap::new();
+        let path = PathBuf::from("/tmp/sample");
+        let now = Instant::now();
+        assert!(mark_processed(&mut processed, &path, 100, 10, now));
+        assert!(!mark_processed(
+            &mut processed,
+            &path,
+            100,
+            10,
+            now + Duration::from_secs(1)
+        ));
+        assert!(mark_processed(
+            &mut processed,
+            &path,
+            200,
+            10,
+            now + Duration::from_secs(1)
+        ));
+        assert!(mark_processed(
+            &mut processed,
+            &path,
+            200,
+            20,
+            now + Duration::from_secs(2)
+        ));
+        assert!(mark_processed(
+            &mut processed,
+            &path,
+            300,
+            20,
+            now + Duration::from_secs(10)
+        ));
+        for index in 0..(MAX_PROCESSED + 100) {
+            let other = PathBuf::from(format!("/tmp/sample-{index}"));
+            mark_processed(&mut processed, &other, 1, 1, now);
+        }
+        assert!(processed.len() <= MAX_PROCESSED);
     }
 
     #[test]

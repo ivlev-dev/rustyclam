@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local, Utc};
-use rustyclam_core::Language;
+use rustyclam_protocol::types::Language;
 use std::path::Path;
 
 pub fn format_bytes(bytes: u64, language: Language) -> String {
@@ -71,7 +71,9 @@ pub fn format_duration(milliseconds: u64, language: Language) -> String {
 }
 
 pub fn format_datetime(utc: &DateTime<Utc>) -> String {
-    utc.with_timezone(&Local).format("%d.%m.%Y, %H:%M").to_string()
+    utc.with_timezone(&Local)
+        .format("%d.%m.%Y, %H:%M")
+        .to_string()
 }
 
 pub fn format_short_datetime(utc: &DateTime<Utc>) -> String {
@@ -166,7 +168,10 @@ mod tests {
         let path = Path::new(&home).join("Downloads/file.zip");
         assert!(shorten_home(&path).starts_with("~/Downloads/file.zip"));
         assert_eq!(shorten_home(Path::new(&home)), "~");
-        assert_eq!(shorten_home(Path::new("/var/lib/clamav")), "/var/lib/clamav");
+        assert_eq!(
+            shorten_home(Path::new("/var/lib/clamav")),
+            "/var/lib/clamav"
+        );
     }
 
     #[test]

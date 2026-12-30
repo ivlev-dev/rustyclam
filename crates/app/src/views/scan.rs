@@ -10,7 +10,7 @@ use gpui::{
     ClickEvent, Context, Div, FontWeight, IntoElement, SharedString, Stateful, div, prelude::*, px,
     relative,
 };
-use rustyclam_core::{Detection, ScanReport, ScanStatus};
+use rustyclam_protocol::types::{Detection, Language, ScanReport, ScanStatus};
 
 fn radio_mark(selected: bool, theme: &Theme) -> Div {
     div()
@@ -21,10 +21,17 @@ fn radio_mark(selected: bool, theme: &Theme) -> Div {
         .size(px(16.))
         .rounded_full()
         .border_1()
-        .border_color(if selected { theme.accent } else { theme.border_strong })
-        .when(selected, |this| this.child(div().size(px(8.)).rounded_full().bg(theme.accent)))
+        .border_color(if selected {
+            theme.accent
+        } else {
+            theme.border_strong
+        })
+        .when(selected, |this| {
+            this.child(div().size(px(8.)).rounded_full().bg(theme.accent))
+        })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scope_option(
     id: &'static str,
     scope: ScanScope,
@@ -205,10 +212,12 @@ fn detections_block(
                         ControlSize::Small,
                         true,
                     )
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                        let detections = current_detections(app);
-                        app.ask_quarantine_all(detections, cx);
-                    })),
+                    .on_click(cx.listener(
+                        move |app, _: &ClickEvent, _, cx| {
+                            let detections = current_detections(app);
+                            app.ask_quarantine_all(detections, cx);
+                        },
+                    )),
                 )
             }),
     );
@@ -216,9 +225,10 @@ fn detections_block(
     let mut rows = div().flex().flex_col();
     for (index, detection) in detections.iter().enumerate() {
         rows = rows.child(
-            detection_row(app, index, detection, theme, s, compact, cx).when(index + 1 < total, |this| {
-                this.border_b_1().border_color(theme.border)
-            }),
+            detection_row(app, index, detection, theme, s, compact, cx)
+                .when(index + 1 < total, |this| {
+                    this.border_b_1().border_color(theme.border)
+                }),
         );
     }
     block = block.child(panel(theme).px(px(18.)).py(px(2.)).child(rows));
@@ -233,28 +243,25 @@ fn current_detections(app: &RustyClamApp) -> Vec<Detection> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stats_row(
     files: u64,
     threats: usize,
     errors: u64,
     elapsed_ms: u64,
-    language: rustyclam_core::Language,
+    language: Language,
     s: &Strings,
     theme: &Theme,
     compact: bool,
 ) -> Div {
-    let mut row = div().flex().items_center().gap(px(if compact { 20. } else { 32. })).flex_wrap();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(if compact { 20. } else { 32. }))
+        .flex_wrap();
     row = row
-        .child(stat_block(
-            s.scan_stat_files,
-            files.to_string(),
-            theme,
-        ))
-        .child(stat_block(
-            s.scan_stat_threats,
-            threats.to_string(),
-            theme,
-        ))
+        .child(stat_block(s.scan_stat_files, files.to_string(), theme))
+        .child(stat_block(s.scan_stat_threats, threats.to_string(), theme))
         .child(stat_block(s.scan_stat_errors, errors.to_string(), theme))
         .child(stat_block(
             s.scan_stat_elapsed,
@@ -267,7 +274,7 @@ fn stats_row(
 fn render_running(
     app: &RustyClamApp,
     run: &ScanRunning,
-    language: rustyclam_core::Language,
+    language: Language,
     theme: &Theme,
     s: &Strings,
     layout: Layout,
@@ -297,7 +304,10 @@ fn render_running(
                         .text_color(theme.text_muted)
                         .child(fmt(
                             s.scan_progress_counts,
-                            &[("done", &run.done.to_string()), ("total", &run.total.to_string())],
+                            &[
+                                ("done", &run.done.to_string()),
+                                ("total", &run.total.to_string()),
+                            ],
                         )),
                 ),
         )
@@ -337,7 +347,11 @@ fn render_running(
                 ),
         );
     }
-    let mut page = div().flex().flex_col().gap(px(18.)).child(panel(theme).px(px(20.)).py(px(18.)).child(body));
+    let mut page = div()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(panel(theme).px(px(20.)).py(px(18.)).child(body));
     if !run.detections.is_empty() {
         page = page.child(detections_block(
             app,
@@ -355,7 +369,7 @@ fn render_running(
 fn render_finished(
     app: &RustyClamApp,
     report: &ScanReport,
-    language: rustyclam_core::Language,
+    language: Language,
     theme: &Theme,
     s: &Strings,
     layout: Layout,
@@ -365,12 +379,29 @@ fn render_finished(
     let (text, color, icon_name) = match report.status {
         ScanStatus::Clean => (s.scan_done_clean.to_string(), theme.accent, Icon::Check),
         ScanStatus::ThreatsFound => (
-            fmt(s.scan_done_threats, &[("n", &report.detections.len().to_string())]),
+            fmt(
+                s.scan_done_threats,
+                &[("n", &report.detections.len().to_string())],
+            ),
             theme.danger,
             Icon::Alert,
         ),
+        ScanStatus::CompletedWithErrors => (
+            fmt(
+                s.scan_done_completed_with_errors,
+                &[
+                    ("files", &report.files_scanned.to_string()),
+                    ("errors", &report.errors.to_string()),
+                ],
+            ),
+            theme.warning,
+            Icon::Alert,
+        ),
         ScanStatus::Cancelled => (
-            fmt(s.scan_done_cancelled, &[("n", &report.files_scanned.to_string())]),
+            fmt(
+                s.scan_done_cancelled,
+                &[("n", &report.files_scanned.to_string())],
+            ),
             theme.warning,
             Icon::Info,
         ),
@@ -449,11 +480,11 @@ pub fn render_scan(
     let locked = scanning;
     let language = app.settings.language;
 
-    let mut page = div()
-        .flex()
-        .flex_col()
-        .gap(px(22.))
-        .child(screen_header(s.scan_title, s.scan_subtitle, theme));
+    let mut page = div().flex().flex_col().gap(px(22.)).child(screen_header(
+        s.scan_title,
+        s.scan_subtitle,
+        theme,
+    ));
 
     let mut scope_block = div().flex().flex_col().gap(px(8.));
     scope_block = scope_block
@@ -527,7 +558,7 @@ pub fn render_scan(
             } else {
                 let total = app.custom_paths.len();
                 for (index, path) in app.custom_paths.iter().enumerate() {
-                    let is_dir = path.is_dir();
+                    let is_dir = app.custom_path_is_dir(path);
                     let path = path.clone();
                     let path_for_remove = path.clone();
                     let row = div()
@@ -541,7 +572,11 @@ pub fn render_scan(
                         .child(icon(
                             if is_dir { Icon::Folder } else { Icon::File },
                             15.0,
-                            if is_dir { theme.accent } else { theme.text_muted },
+                            if is_dir {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            },
                         ))
                         .child(
                             div()
@@ -569,9 +604,11 @@ pub fn render_scan(
                                 ControlSize::Small,
                                 true,
                             )
-                            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                                app.remove_custom_path(&path_for_remove, cx)
-                            })),
+                            .on_click(cx.listener(
+                                move |app, _: &ClickEvent, _, cx| {
+                                    app.remove_custom_path(&path_for_remove, cx)
+                                },
+                            )),
                         )
                     };
                     content = content.child(row);
@@ -594,17 +631,22 @@ pub fn render_scan(
 
     let mut actions = div().flex().items_center().gap(px(8.)).flex_wrap();
     if scanning {
+        let cancelling = app.is_cancelling();
         actions = actions.child(
             button(
                 app,
                 cx,
                 "scan-stop",
-                s.stop_scan,
+                if cancelling {
+                    s.stopping_scan
+                } else {
+                    s.stop_scan
+                },
                 Some(Icon::Stop),
                 theme,
                 ButtonKind::Secondary,
                 ControlSize::Normal,
-                true,
+                !cancelling,
             )
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.cancel_scan(cx))),
         );
@@ -668,6 +710,27 @@ pub fn render_scan(
         actions = actions.child(add_folder).child(add_file);
     }
     page = page.child(actions);
+
+    if scanning && app.is_cancelling() {
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(spinning(
+                    "scan-stopping-spinner",
+                    Icon::Refresh,
+                    14.0,
+                    theme.warning,
+                ))
+                .child(
+                    div()
+                        .text_size(px(TEXT_TINY))
+                        .text_color(theme.warning)
+                        .child(s.scan_stopping_hint),
+                ),
+        );
+    }
 
     if !app.engine_ready() && !scanning {
         let (message, loading) = match &app.engine {
@@ -740,9 +803,7 @@ pub fn render_scan(
                     ),
             ),
         ),
-        ScanRuntime::Running(run) => {
-            Some(render_running(app, run, language, theme, s, layout, cx))
-        }
+        ScanRuntime::Running(run) => Some(render_running(app, run, language, theme, s, layout, cx)),
         ScanRuntime::Finished(report) => {
             Some(render_finished(app, report, language, theme, s, layout, cx))
         }

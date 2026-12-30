@@ -1,7 +1,5 @@
 use chrono::Utc;
-use rustyclam_core::{
-    AppPaths, Detection, HistoryStore, Quarantine, ScanReport, ScanStatus,
-};
+use rustyclam_core::{AppPaths, Detection, HistoryStore, Quarantine, ScanReport, ScanStatus};
 use std::path::PathBuf;
 
 fn main() {
@@ -12,16 +10,25 @@ fn main() {
     std::fs::create_dir_all(&scratch).expect("scratch dir");
 
     let first = scratch.join("invoice_2026_12.com");
-    std::fs::write(&first, b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
-        .expect("write eicar");
+    std::fs::write(
+        &first,
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+    )
+    .expect("write eicar");
     if let Ok(entry) = quarantine.add(&first, "Eicar-Test-Signature") {
-        println!("quarantined: {} ({} bytes)", entry.file_name, entry.size_bytes);
+        println!(
+            "quarantined: {} ({} bytes)",
+            entry.file_name, entry.size_bytes
+        );
     }
 
     let second = scratch.join("cracked_tool_setup.exe");
     std::fs::write(&second, b"demo payload for quarantine screen").expect("write demo");
     if let Ok(entry) = quarantine.add(&second, "Win.Trojan.Demo-1") {
-        println!("quarantined: {} ({} bytes)", entry.file_name, entry.size_bytes);
+        println!(
+            "quarantined: {} ({} bytes)",
+            entry.file_name, entry.size_bytes
+        );
     }
 
     let history = HistoryStore::new(paths.history_file());
@@ -32,7 +39,10 @@ fn main() {
             started_at: now - chrono::Duration::hours(26),
             finished_at: now - chrono::Duration::hours(26) + chrono::Duration::seconds(74),
             duration_ms: 74_300,
-            targets: vec![PathBuf::from("/home/user/Downloads"), PathBuf::from("/home/user/Documents")],
+            targets: vec![
+                PathBuf::from("/home/user/Downloads"),
+                PathBuf::from("/home/user/Documents"),
+            ],
             files_scanned: 1284,
             bytes_scanned: 734_003_200,
             detections: Vec::new(),
@@ -79,6 +89,10 @@ fn main() {
     for report in &reports {
         history.append(report).expect("append history");
     }
-    println!("seeded: {} quarantine entries, {} history records", quarantine.list().map(|items| items.len()).unwrap_or(0), reports.len());
+    println!(
+        "seeded: {} quarantine entries, {} history records",
+        quarantine.list().map(|items| items.len()).unwrap_or(0),
+        reports.len()
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }

@@ -1,6 +1,6 @@
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, IntoElement, Rgba, Svg, Transformation,
-    percentage, prelude::*, px, svg,
+    Animation, AnimationExt as _, AnyElement, IntoElement, Rgba, Svg, Transformation, percentage,
+    prelude::*, px, svg,
 };
 use std::time::Duration as StdDuration;
 

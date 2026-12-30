@@ -1,0 +1,27 @@
+{
+  "watch_paths": [
+    "/home",
+    "/tmp",
+    "/var/tmp"
+  ],
+  "exclude_paths": [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/var/lib/rustyclam",
+    "/etc/ssl",
+    "/usr/lib",
+    "/usr/share",
+    "/var/cache"
+  ],
+  "database_path": null,
+  "quarantine_dir": "/var/lib/rustyclam/quarantine",
+  "reports_dir": "/var/lib/rustyclam/reports",
+  "scan_interval_hours": 24,
+  "scan_on_start": true,
+  "max_scan_file_size_mb": 100,
+  "worker_threads": 2,
+  "clean_cache_ttl_secs": 600,
+  "fanotify_enabled": true
+}

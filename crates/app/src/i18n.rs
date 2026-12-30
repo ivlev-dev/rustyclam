@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use rustyclam_core::Language;
+use rustyclam_protocol::types::Language;
 
 pub struct Strings {
     pub app_name: &'static str,
@@ -23,6 +23,7 @@ pub struct Strings {
     pub update_stage_checking: &'static str,
     pub update_stage_downloading: &'static str,
     pub update_stage_loading: &'static str,
+    pub update_stage_done: &'static str,
     pub update_ok: &'static str,
     pub update_uptodate: &'static str,
     pub update_failed: &'static str,
@@ -30,6 +31,7 @@ pub struct Strings {
     pub overview_title: &'static str,
     pub overview_status_protected: &'static str,
     pub overview_status_threats: &'static str,
+    pub overview_status_completed_with_errors: &'static str,
     pub overview_status_scanning: &'static str,
     pub overview_status_engine_error: &'static str,
     pub overview_status_updating: &'static str,
@@ -41,6 +43,7 @@ pub struct Strings {
     pub overview_subtitle_clean: &'static str,
     pub overview_subtitle_threats: &'static str,
     pub overview_subtitle_engine_error: &'static str,
+    pub overview_subtitle_failed: &'static str,
     pub scan_now: &'static str,
     pub quick_scan_hint: &'static str,
     pub ring_engine: &'static str,
@@ -51,6 +54,7 @@ pub struct Strings {
     pub ring_never: &'static str,
     pub ring_clean: &'static str,
     pub ring_threats: &'static str,
+    pub ring_completed_with_errors: &'static str,
     pub ring_cancelled: &'static str,
     pub ring_scanning: &'static str,
     pub last_scan_title: &'static str,
@@ -63,6 +67,7 @@ pub struct Strings {
     pub event_type_quarantine: &'static str,
     pub event_clean: &'static str,
     pub event_threats: &'static str,
+    pub event_scan_completed_with_errors: &'static str,
     pub event_cancelled: &'static str,
     pub event_failed: &'static str,
     pub event_updated: &'static str,
@@ -84,6 +89,8 @@ pub struct Strings {
     pub remove_target: &'static str,
     pub start_scan: &'static str,
     pub stop_scan: &'static str,
+    pub stopping_scan: &'static str,
+    pub scan_stopping_hint: &'static str,
     pub scan_preparing: &'static str,
     pub scan_progress_title: &'static str,
     pub scan_progress_counts: &'static str,
@@ -106,6 +113,7 @@ pub struct Strings {
     pub quarantined_toast: &'static str,
     pub scan_done_clean: &'static str,
     pub scan_done_threats: &'static str,
+    pub scan_done_completed_with_errors: &'static str,
     pub scan_done_cancelled: &'static str,
     pub scan_failed: &'static str,
     pub scan_targets_invalid: &'static str,
@@ -142,10 +150,12 @@ pub struct Strings {
     pub col_duration: &'static str,
     pub status_clean: &'static str,
     pub status_threats: &'static str,
+    pub status_completed_with_errors: &'static str,
     pub status_cancelled: &'static str,
     pub status_failed: &'static str,
     pub history_scope_quick: &'static str,
     pub history_scope_custom: &'static str,
+    pub history_scope_system: &'static str,
     pub clear_history: &'static str,
     pub clear_confirm_title: &'static str,
     pub clear_confirm_body: &'static str,
@@ -178,6 +188,8 @@ pub struct Strings {
     pub toast_realtime_failed: &'static str,
     pub notifications_label: &'static str,
     pub notifications_hint: &'static str,
+    pub auto_update_label: &'static str,
+    pub auto_update_hint: &'static str,
     pub scan_archives_label: &'static str,
     pub scan_archives_hint: &'static str,
     pub heuristic_label: &'static str,
@@ -200,6 +212,7 @@ pub struct Strings {
     pub db_path_choose: &'static str,
     pub saved_toast: &'static str,
     pub settings_save_failed: &'static str,
+    pub daemon_error: &'static str,
     pub cancel: &'static str,
     pub close: &'static str,
     pub ok: &'static str,
@@ -218,6 +231,9 @@ pub struct Strings {
     pub engine_error_body: &'static str,
     pub loading_engine: &'static str,
     pub later: &'static str,
+    pub database_stale_warning: &'static str,
+    pub helper_active_label: &'static str,
+    pub helper_inactive_label: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -241,6 +257,7 @@ static RU: Strings = Strings {
     update_stage_checking: "Проверяем обновления…",
     update_stage_downloading: "Загружаем {name}…",
     update_stage_loading: "Применяем обновления…",
+    update_stage_done: "Обновление завершено",
     update_ok: "Базы сигнатур обновлены",
     update_uptodate: "Базы уже актуальны",
     update_failed: "Не удалось обновить базы: {error}",
@@ -248,6 +265,7 @@ static RU: Strings = Strings {
     overview_title: "Обзор",
     overview_status_protected: "Угроз не обнаружено",
     overview_status_threats: "Обнаружены угрозы",
+    overview_status_completed_with_errors: "Проверка завершена с ошибками",
     overview_status_scanning: "Идёт проверка",
     overview_status_engine_error: "Движок недоступен",
     overview_status_updating: "Обновляем базы…",
@@ -259,6 +277,7 @@ static RU: Strings = Strings {
     overview_subtitle_clean: "Последняя проверка не нашла угроз. Базы сигнатур загружены.",
     overview_subtitle_threats: "Найдено угроз: {n}. Переместите заражённые файлы в карантин.",
     overview_subtitle_engine_error: "Не удалось загрузить базы сигнатур. Проверьте каталог баз или обновите базы.",
+    overview_subtitle_failed: "Последняя проверка завершилась с ошибкой. Запустите её снова.",
     scan_now: "Проверить компьютер",
     quick_scan_hint: "Быстрая проверка: Загрузки, Документы, Рабочий стол и временные файлы",
     ring_engine: "Движок",
@@ -269,6 +288,7 @@ static RU: Strings = Strings {
     ring_never: "Не было",
     ring_clean: "Чисто",
     ring_threats: "Угроз: {n}",
+    ring_completed_with_errors: "С ошибками",
     ring_cancelled: "Отменено",
     ring_scanning: "Проверка…",
     last_scan_title: "Последняя проверка",
@@ -281,6 +301,7 @@ static RU: Strings = Strings {
     event_type_quarantine: "Карантин",
     event_clean: "Угроз не найдено",
     event_threats: "Найдено угроз: {n}",
+    event_scan_completed_with_errors: "Проверка завершена с ошибками",
     event_cancelled: "Проверка отменена",
     event_failed: "Ошибка проверки",
     event_updated: "Базы сигнатур обновлены",
@@ -302,6 +323,8 @@ static RU: Strings = Strings {
     remove_target: "Убрать",
     start_scan: "Начать проверку",
     stop_scan: "Остановить",
+    stopping_scan: "Останавливается…",
+    scan_stopping_hint: "Останавливаем проверку: завершаем текущий файл…",
     scan_preparing: "Подготовка: собираем список файлов…",
     scan_progress_title: "Проверяется",
     scan_progress_counts: "Обработано {done} из {total}",
@@ -324,6 +347,7 @@ static RU: Strings = Strings {
     quarantined_toast: "Файл перемещён в карантин",
     scan_done_clean: "Проверка завершена. Угроз не найдено.",
     scan_done_threats: "Проверка завершена. Найдено угроз: {n}.",
+    scan_done_completed_with_errors: "Проверка завершена с ошибками. Файлов обработано: {files}, ошибок: {errors}.",
     scan_done_cancelled: "Проверка отменена. Обработано файлов: {n}.",
     scan_failed: "Не удалось выполнить проверку: {error}",
     scan_targets_invalid: "Не выбрано ни одного пути для проверки.",
@@ -360,13 +384,15 @@ static RU: Strings = Strings {
     col_duration: "Время",
     status_clean: "Чисто",
     status_threats: "Угрозы",
+    status_completed_with_errors: "Завершено с ошибками",
     status_cancelled: "Отменено",
     status_failed: "Ошибка",
     history_scope_quick: "Быстрая проверка",
     history_scope_custom: "Свои пути",
+    history_scope_system: "Системная проверка",
     clear_history: "Очистить историю",
     clear_confirm_title: "Очистить историю проверок?",
-    clear_confirm_body: "Все записи о проверках будут удалены. Карантин и настройки останутся на месте.",
+    clear_confirm_body: "Записи истории пользовательских проверок будут удалены. Системные отчёты, карантин и настройки останутся на месте.",
     clear_confirm_action: "Очистить",
     history_cleared_toast: "История очищена",
     settings_title: "Настройки",
@@ -396,6 +422,8 @@ static RU: Strings = Strings {
     toast_realtime_failed: "Фоновая защита: не удалось изолировать {name}",
     notifications_label: "Уведомлять о завершении проверки",
     notifications_hint: "Системное уведомление с итогом проверки или обновления баз.",
+    auto_update_label: "Автообновление баз сигнатур",
+    auto_update_hint: "Фоновый демон сам проверяет и загружает обновления баз по расписанию.",
     scan_archives_label: "Сканировать архивы",
     scan_archives_hint: "Проверять содержимое zip, tar, 7z и других контейнеров.",
     heuristic_label: "Эвристический анализ",
@@ -418,6 +446,7 @@ static RU: Strings = Strings {
     db_path_choose: "Выбрать папку",
     saved_toast: "Настройки сохранены",
     settings_save_failed: "Не удалось сохранить настройки: {error}",
+    daemon_error: "Ошибка демона: {error}",
     cancel: "Отмена",
     close: "Закрыть",
     ok: "Понятно",
@@ -436,6 +465,9 @@ static RU: Strings = Strings {
     engine_error_body: "Не удалось загрузить базы сигнатур из каталога {path}. Проверьте каталог в настройках или обновите базы.",
     loading_engine: "Загружаем базы сигнатур…",
     later: "Позже",
+    database_stale_warning: "Базы сигнатур устарели (старше 3 суток). Обновите базы.",
+    helper_active_label: "Фоновая защита: fanotify активна",
+    helper_inactive_label: "Фоновая защита: inotify",
 };
 
 static EN: Strings = Strings {
@@ -459,6 +491,7 @@ static EN: Strings = Strings {
     update_stage_checking: "Checking for updates…",
     update_stage_downloading: "Downloading {name}…",
     update_stage_loading: "Applying updates…",
+    update_stage_done: "Update complete",
     update_ok: "Signature databases updated",
     update_uptodate: "Databases are already up to date",
     update_failed: "Could not update databases: {error}",
@@ -466,6 +499,7 @@ static EN: Strings = Strings {
     overview_title: "Overview",
     overview_status_protected: "No threats found",
     overview_status_threats: "Threats detected",
+    overview_status_completed_with_errors: "Scan completed with errors",
     overview_status_scanning: "Scan in progress",
     overview_status_engine_error: "Engine unavailable",
     overview_status_updating: "Updating databases…",
@@ -477,6 +511,7 @@ static EN: Strings = Strings {
     overview_subtitle_clean: "The last scan found no threats. Signature databases are loaded.",
     overview_subtitle_threats: "Threats found: {n}. Move infected files to quarantine.",
     overview_subtitle_engine_error: "Could not load signature databases. Check the database directory or update the databases.",
+    overview_subtitle_failed: "The last scan failed. Run it again.",
     scan_now: "Scan computer",
     quick_scan_hint: "Quick scan: Downloads, Documents, Desktop and temporary files",
     ring_engine: "Engine",
@@ -487,6 +522,7 @@ static EN: Strings = Strings {
     ring_never: "Never",
     ring_clean: "Clean",
     ring_threats: "Threats: {n}",
+    ring_completed_with_errors: "Errors",
     ring_cancelled: "Cancelled",
     ring_scanning: "Scanning…",
     last_scan_title: "Last scan",
@@ -499,6 +535,7 @@ static EN: Strings = Strings {
     event_type_quarantine: "Quarantine",
     event_clean: "No threats found",
     event_threats: "Threats found: {n}",
+    event_scan_completed_with_errors: "Scan completed with errors",
     event_cancelled: "Scan cancelled",
     event_failed: "Scan failed",
     event_updated: "Signature databases updated",
@@ -520,6 +557,8 @@ static EN: Strings = Strings {
     remove_target: "Remove",
     start_scan: "Start scan",
     stop_scan: "Stop",
+    stopping_scan: "Stopping…",
+    scan_stopping_hint: "Stopping the scan: finishing the current file…",
     scan_preparing: "Preparing: collecting the file list…",
     scan_progress_title: "Scanning",
     scan_progress_counts: "Processed {done} of {total}",
@@ -542,6 +581,7 @@ static EN: Strings = Strings {
     quarantined_toast: "File moved to quarantine",
     scan_done_clean: "Scan complete. No threats found.",
     scan_done_threats: "Scan complete. Threats found: {n}.",
+    scan_done_completed_with_errors: "Scan completed with errors. Files processed: {files}, errors: {errors}.",
     scan_done_cancelled: "Scan cancelled. Files processed: {n}.",
     scan_failed: "Could not run the scan: {error}",
     scan_targets_invalid: "No scan paths selected.",
@@ -578,13 +618,15 @@ static EN: Strings = Strings {
     col_duration: "Duration",
     status_clean: "Clean",
     status_threats: "Threats",
+    status_completed_with_errors: "Completed with errors",
     status_cancelled: "Cancelled",
     status_failed: "Failed",
     history_scope_quick: "Quick scan",
     history_scope_custom: "Custom paths",
+    history_scope_system: "System scan",
     clear_history: "Clear history",
     clear_confirm_title: "Clear scan history?",
-    clear_confirm_body: "All scan records will be removed. Quarantine and settings will stay intact.",
+    clear_confirm_body: "User scan history records will be removed. System reports, quarantine and settings will stay intact.",
     clear_confirm_action: "Clear",
     history_cleared_toast: "History cleared",
     settings_title: "Settings",
@@ -614,6 +656,8 @@ static EN: Strings = Strings {
     toast_realtime_failed: "Real-time protection: could not isolate {name}",
     notifications_label: "Notify when a scan finishes",
     notifications_hint: "A system notification with the scan or update result.",
+    auto_update_label: "Automatic signature updates",
+    auto_update_hint: "The background daemon checks and downloads database updates on a schedule.",
     scan_archives_label: "Scan archives",
     scan_archives_hint: "Inspect the contents of zip, tar, 7z and other containers.",
     heuristic_label: "Heuristic analysis",
@@ -636,6 +680,7 @@ static EN: Strings = Strings {
     db_path_choose: "Choose folder",
     saved_toast: "Settings saved",
     settings_save_failed: "Could not save settings: {error}",
+    daemon_error: "Daemon error: {error}",
     cancel: "Cancel",
     close: "Close",
     ok: "OK",
@@ -654,6 +699,9 @@ static EN: Strings = Strings {
     engine_error_body: "Could not load signature databases from {path}. Check the directory in settings or update the databases.",
     loading_engine: "Loading signature databases…",
     later: "Later",
+    database_stale_warning: "Signature databases are stale (older than 3 days). Update the databases.",
+    helper_active_label: "Real-time protection: fanotify active",
+    helper_inactive_label: "Real-time protection: inotify",
 };
 
 pub fn strings(language: Language) -> &'static Strings {
@@ -715,6 +763,7 @@ mod tests {
             $m!($ru.update_stage_checking, $en.update_stage_checking);
             $m!($ru.update_stage_downloading, $en.update_stage_downloading);
             $m!($ru.update_stage_loading, $en.update_stage_loading);
+            $m!($ru.update_stage_done, $en.update_stage_done);
             $m!($ru.update_ok, $en.update_ok);
             $m!($ru.update_uptodate, $en.update_uptodate);
             $m!($ru.update_failed, $en.update_failed);
@@ -722,8 +771,15 @@ mod tests {
             $m!($ru.overview_title, $en.overview_title);
             $m!($ru.overview_status_protected, $en.overview_status_protected);
             $m!($ru.overview_status_threats, $en.overview_status_threats);
+            $m!(
+                $ru.overview_status_completed_with_errors,
+                $en.overview_status_completed_with_errors
+            );
             $m!($ru.overview_status_scanning, $en.overview_status_scanning);
-            $m!($ru.overview_status_engine_error, $en.overview_status_engine_error);
+            $m!(
+                $ru.overview_status_engine_error,
+                $en.overview_status_engine_error
+            );
             $m!($ru.overview_status_updating, $en.overview_status_updating);
             $m!($ru.overview_status_never, $en.overview_status_never);
             $m!($ru.overview_status_loading, $en.overview_status_loading);
@@ -732,7 +788,11 @@ mod tests {
             $m!($ru.overview_subtitle_never, $en.overview_subtitle_never);
             $m!($ru.overview_subtitle_clean, $en.overview_subtitle_clean);
             $m!($ru.overview_subtitle_threats, $en.overview_subtitle_threats);
-            $m!($ru.overview_subtitle_engine_error, $en.overview_subtitle_engine_error);
+            $m!(
+                $ru.overview_subtitle_engine_error,
+                $en.overview_subtitle_engine_error
+            );
+            $m!($ru.overview_subtitle_failed, $en.overview_subtitle_failed);
             $m!($ru.scan_now, $en.scan_now);
             $m!($ru.quick_scan_hint, $en.quick_scan_hint);
             $m!($ru.ring_engine, $en.ring_engine);
@@ -743,6 +803,10 @@ mod tests {
             $m!($ru.ring_never, $en.ring_never);
             $m!($ru.ring_clean, $en.ring_clean);
             $m!($ru.ring_threats, $en.ring_threats);
+            $m!(
+                $ru.ring_completed_with_errors,
+                $en.ring_completed_with_errors
+            );
             $m!($ru.ring_cancelled, $en.ring_cancelled);
             $m!($ru.ring_scanning, $en.ring_scanning);
             $m!($ru.last_scan_title, $en.last_scan_title);
@@ -755,6 +819,10 @@ mod tests {
             $m!($ru.event_type_quarantine, $en.event_type_quarantine);
             $m!($ru.event_clean, $en.event_clean);
             $m!($ru.event_threats, $en.event_threats);
+            $m!(
+                $ru.event_scan_completed_with_errors,
+                $en.event_scan_completed_with_errors
+            );
             $m!($ru.event_cancelled, $en.event_cancelled);
             $m!($ru.event_failed, $en.event_failed);
             $m!($ru.event_updated, $en.event_updated);
@@ -776,6 +844,8 @@ mod tests {
             $m!($ru.remove_target, $en.remove_target);
             $m!($ru.start_scan, $en.start_scan);
             $m!($ru.stop_scan, $en.stop_scan);
+            $m!($ru.stopping_scan, $en.stopping_scan);
+            $m!($ru.scan_stopping_hint, $en.scan_stopping_hint);
             $m!($ru.scan_preparing, $en.scan_preparing);
             $m!($ru.scan_progress_title, $en.scan_progress_title);
             $m!($ru.scan_progress_counts, $en.scan_progress_counts);
@@ -789,8 +859,14 @@ mod tests {
             $m!($ru.scan_detection_signature, $en.scan_detection_signature);
             $m!($ru.quarantine_action, $en.quarantine_action);
             $m!($ru.quarantine_all, $en.quarantine_all);
-            $m!($ru.quarantine_all_confirm_title, $en.quarantine_all_confirm_title);
-            $m!($ru.quarantine_all_confirm_body, $en.quarantine_all_confirm_body);
+            $m!(
+                $ru.quarantine_all_confirm_title,
+                $en.quarantine_all_confirm_title
+            );
+            $m!(
+                $ru.quarantine_all_confirm_body,
+                $en.quarantine_all_confirm_body
+            );
             $m!($ru.quarantine_confirm_title, $en.quarantine_confirm_title);
             $m!($ru.quarantine_confirm_body, $en.quarantine_confirm_body);
             $m!($ru.quarantine_confirm_action, $en.quarantine_confirm_action);
@@ -798,6 +874,10 @@ mod tests {
             $m!($ru.quarantined_toast, $en.quarantined_toast);
             $m!($ru.scan_done_clean, $en.scan_done_clean);
             $m!($ru.scan_done_threats, $en.scan_done_threats);
+            $m!(
+                $ru.scan_done_completed_with_errors,
+                $en.scan_done_completed_with_errors
+            );
             $m!($ru.scan_done_cancelled, $en.scan_done_cancelled);
             $m!($ru.scan_failed, $en.scan_failed);
             $m!($ru.scan_targets_invalid, $en.scan_targets_invalid);
@@ -834,10 +914,15 @@ mod tests {
             $m!($ru.col_duration, $en.col_duration);
             $m!($ru.status_clean, $en.status_clean);
             $m!($ru.status_threats, $en.status_threats);
+            $m!(
+                $ru.status_completed_with_errors,
+                $en.status_completed_with_errors
+            );
             $m!($ru.status_cancelled, $en.status_cancelled);
             $m!($ru.status_failed, $en.status_failed);
             $m!($ru.history_scope_quick, $en.history_scope_quick);
             $m!($ru.history_scope_custom, $en.history_scope_custom);
+            $m!($ru.history_scope_system, $en.history_scope_system);
             $m!($ru.clear_history, $en.clear_history);
             $m!($ru.clear_confirm_title, $en.clear_confirm_title);
             $m!($ru.clear_confirm_body, $en.clear_confirm_body);
@@ -864,12 +949,20 @@ mod tests {
             $m!($ru.toggle_autostart_label, $en.toggle_autostart_label);
             $m!($ru.toggle_autostart_hint, $en.toggle_autostart_hint);
             $m!($ru.event_type_realtime, $en.event_type_realtime);
-            $m!($ru.event_realtime_quarantined, $en.event_realtime_quarantined);
+            $m!(
+                $ru.event_realtime_quarantined,
+                $en.event_realtime_quarantined
+            );
             $m!($ru.event_realtime_failed, $en.event_realtime_failed);
-            $m!($ru.toast_realtime_quarantined, $en.toast_realtime_quarantined);
+            $m!(
+                $ru.toast_realtime_quarantined,
+                $en.toast_realtime_quarantined
+            );
             $m!($ru.toast_realtime_failed, $en.toast_realtime_failed);
             $m!($ru.notifications_label, $en.notifications_label);
             $m!($ru.notifications_hint, $en.notifications_hint);
+            $m!($ru.auto_update_label, $en.auto_update_label);
+            $m!($ru.auto_update_hint, $en.auto_update_hint);
             $m!($ru.scan_archives_label, $en.scan_archives_label);
             $m!($ru.scan_archives_hint, $en.scan_archives_hint);
             $m!($ru.heuristic_label, $en.heuristic_label);
@@ -892,6 +985,7 @@ mod tests {
             $m!($ru.db_path_choose, $en.db_path_choose);
             $m!($ru.saved_toast, $en.saved_toast);
             $m!($ru.settings_save_failed, $en.settings_save_failed);
+            $m!($ru.daemon_error, $en.daemon_error);
             $m!($ru.cancel, $en.cancel);
             $m!($ru.close, $en.close);
             $m!($ru.ok, $en.ok);
@@ -910,6 +1004,9 @@ mod tests {
             $m!($ru.engine_error_body, $en.engine_error_body);
             $m!($ru.loading_engine, $en.loading_engine);
             $m!($ru.later, $en.later);
+            $m!($ru.database_stale_warning, $en.database_stale_warning);
+            $m!($ru.helper_active_label, $en.helper_active_label);
+            $m!($ru.helper_inactive_label, $en.helper_inactive_label);
         };
     }
 
@@ -983,5 +1080,36 @@ mod tests {
     fn i18n_format_handles_empty_input() {
         assert_eq!(format("", &[]), "");
         assert_eq!(format("plain", &[]), "plain");
+    }
+
+    #[test]
+    fn completed_with_errors_strings_are_localized() {
+        assert_eq!(
+            strings(Language::Ru).status_completed_with_errors,
+            "Завершено с ошибками"
+        );
+        assert_eq!(
+            strings(Language::En).status_completed_with_errors,
+            "Completed with errors"
+        );
+        assert_eq!(
+            format(
+                strings(Language::En).scan_done_completed_with_errors,
+                &[("files", "12"), ("errors", "2")],
+            ),
+            "Scan completed with errors. Files processed: 12, errors: 2."
+        );
+        assert!(strings(Language::Ru).database_stale_warning.contains("3"));
+        assert!(strings(Language::En).database_stale_warning.contains("3"));
+        assert!(
+            strings(Language::Ru)
+                .helper_active_label
+                .contains("fanotify")
+        );
+        assert!(
+            strings(Language::En)
+                .helper_inactive_label
+                .contains("inotify")
+        );
     }
 }

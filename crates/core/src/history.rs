@@ -1,4 +1,5 @@
 use crate::error::{CoreError, Result};
+use crate::fsutil::set_mode;
 use crate::types::ScanReport;
 use std::path::{Path, PathBuf};
 
@@ -19,34 +20,108 @@ impl HistoryStore {
     }
 
     pub fn load(&self) -> Result<Vec<ScanReport>> {
-        if !self.path.exists() {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "history path is not a regular file",
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+        let data = std::fs::read(&self.path)?;
+        if data.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Ok(Vec::new());
         }
-        let data = std::fs::read_to_string(&self.path)?;
-        if data.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut reports: Vec<ScanReport> = serde_json::from_str(&data)?;
-        reports.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        let mut reports: Vec<ScanReport> = serde_json::from_slice(&data)?;
+        reports.sort_by_key(|report| std::cmp::Reverse(report.started_at));
         Ok(reports)
     }
 
+    fn corrupt_backup_path(&self) -> PathBuf {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("history.json"));
+        let timestamp = chrono::Utc::now().timestamp();
+        let candidate = parent.join(format!("{file_name}.corrupt-{timestamp}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        parent.join(format!(
+            "{file_name}.corrupt-{timestamp}-{:08x}",
+            rand::random::<u32>()
+        ))
+    }
+
+    fn lock_exclusive(&self) -> Result<std::fs::File> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut lock_name = self.path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if ret != 0 {
+                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        #[cfg(not(unix))]
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(CoreError::Io(error)),
+            }
+        }
+        set_mode(&lock_path, 0o600);
+        Ok(file)
+    }
+
     pub fn append(&self, report: &ScanReport) -> Result<()> {
+        let _lock = self.lock_exclusive()?;
         let mut reports = match self.load() {
             Ok(reports) => reports,
-            Err(_) => Vec::new(),
+            Err(CoreError::Serde(_)) => {
+                let backup = self.corrupt_backup_path();
+                std::fs::rename(&self.path, &backup)?;
+                Vec::new()
+            }
+            Err(error) => return Err(error),
         };
         if let Some(existing) = reports.iter_mut().find(|item| item.id == report.id) {
             *existing = report.clone();
         } else {
             reports.insert(0, report.clone());
         }
-        reports.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        reports.sort_by_key(|item| std::cmp::Reverse(item.started_at));
         reports.truncate(MAX_HISTORY_ENTRIES);
         self.write(&reports)
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
+        let _lock = self.lock_exclusive()?;
         let mut reports = self.load()?;
         let before = reports.len();
         reports.retain(|item| item.id != id);
@@ -57,6 +132,7 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> Result<()> {
+        let _lock = self.lock_exclusive()?;
         self.write(&[])
     }
 
@@ -141,9 +217,68 @@ mod tests {
         store.append(&report("b", 2)).unwrap();
         store.remove("a").unwrap();
         assert_eq!(store.load().unwrap().len(), 1);
-        assert!(matches!(store.remove("missing"), Err(CoreError::NotFound(_))));
+        assert!(matches!(
+            store.remove("missing"),
+            Err(CoreError::NotFound(_))
+        ));
         store.clear().unwrap();
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_appends_keep_all_entries() {
+        let store = temp_store("concurrent");
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store
+                    .append(&report(&format!("scan-{index}"), 100 + index))
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let items = store.load().unwrap();
+        assert_eq!(items.len(), 8);
+    }
+
+    #[test]
+    fn append_preserves_corrupted_history_as_backup() {
+        let store = temp_store("corrupt");
+        let corrupt = b"{ broken json";
+        std::fs::write(store.path(), corrupt).unwrap();
+        store.append(&report("fresh", 300)).unwrap();
+        let items = store.load().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "fresh");
+        let parent = store.path().parent().unwrap();
+        let backups: Vec<PathBuf> = std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .map(|name| name.to_string_lossy().contains(".corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_symlink_history() {
+        use std::os::unix::fs::symlink;
+        let store = temp_store("symlink");
+        let target = store.path().parent().unwrap().join("target.json");
+        std::fs::write(&target, b"[]").unwrap();
+        symlink(&target, store.path()).unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"[]");
     }
 
     #[test]

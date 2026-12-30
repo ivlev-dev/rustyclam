@@ -6,20 +6,35 @@ use crate::theme::*;
 use crate::views::{Layout, empty_state, screen_title_row};
 use crate::widgets::*;
 use gpui::{ClickEvent, Context, Div, FontWeight, div, prelude::*, px};
-use rustyclam_core::{Language, ScanReport, ScanStatus};
+use rustyclam_protocol::types::{Language, ScanReport, ScanStatus};
 
-fn status_visual(status: ScanStatus, s: &Strings, theme: &Theme) -> (&'static str, gpui::Rgba, gpui::Rgba) {
+fn status_visual(
+    status: ScanStatus,
+    s: &Strings,
+    theme: &Theme,
+) -> (&'static str, gpui::Rgba, gpui::Rgba) {
     match status {
         ScanStatus::Clean => (s.status_clean, theme.accent, theme.accent_soft),
         ScanStatus::ThreatsFound => (s.status_threats, theme.danger, theme.danger_soft),
+        ScanStatus::CompletedWithErrors => (
+            s.status_completed_with_errors,
+            theme.warning,
+            theme.warning_soft,
+        ),
         ScanStatus::Cancelled => (s.status_cancelled, theme.warning, theme.warning_soft),
         ScanStatus::Failed => (s.status_failed, theme.danger, theme.danger_soft),
     }
 }
 
-fn scope_visual<'a>(report: &ScanReport, quick_targets: &[std::path::PathBuf], s: &'a Strings) -> (&'static str, String) {
+fn scope_visual(
+    report: &ScanReport,
+    quick_targets: &[std::path::PathBuf],
+    s: &Strings,
+) -> (&'static str, String) {
     let is_quick = report.targets == quick_targets;
-    if is_quick {
+    if report.targets.len() == 1 && report.targets[0] == std::path::Path::new("/") {
+        (s.history_scope_system, String::new())
+    } else if is_quick {
         (s.history_scope_quick, String::new())
     } else {
         let first = report
@@ -54,10 +69,38 @@ fn table_header(theme: &Theme, s: &Strings) -> Div {
         .border_color(theme.border)
         .child(div().w(px(120.)).flex_none().child(cell(s.col_status)))
         .child(div().flex_1().min_w(px(0.)).child(cell(s.col_scope)))
-        .child(div().w(px(76.)).flex_none().flex().justify_end().child(cell(s.col_files)))
-        .child(div().w(px(76.)).flex_none().flex().justify_end().child(cell(s.col_threats)))
-        .child(div().w(px(100.)).flex_none().flex().justify_end().child(cell(s.col_duration)))
-        .child(div().w(px(132.)).flex_none().flex().justify_end().child(cell(s.col_date)))
+        .child(
+            div()
+                .w(px(76.))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(cell(s.col_files)),
+        )
+        .child(
+            div()
+                .w(px(76.))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(cell(s.col_threats)),
+        )
+        .child(
+            div()
+                .w(px(100.))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(cell(s.col_duration)),
+        )
+        .child(
+            div()
+                .w(px(132.))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(cell(s.col_date)),
+        )
 }
 
 pub fn render_history(
@@ -69,10 +112,15 @@ pub fn render_history(
 ) -> Div {
     let language: Language = app.settings.language;
     let wide = layout.is_wide();
-    let count = app.history.len();
+    let mut reports: Vec<&ScanReport> = app
+        .history
+        .iter()
+        .chain(app.system_reports.iter())
+        .collect();
+    reports.sort_by_key(|a| std::cmp::Reverse(a.started_at));
     let quick_targets = app.quick_scan_paths();
 
-    let trailing = if count > 0 {
+    let trailing = if !app.history.is_empty() {
         Some(
             button(
                 app,
@@ -98,7 +146,7 @@ pub fn render_history(
         trailing,
     ));
 
-    if app.history.is_empty() {
+    if reports.is_empty() {
         page = page.child(empty_state(
             Icon::History,
             s.history_empty_title,
@@ -110,8 +158,8 @@ pub fn render_history(
 
     if wide {
         let mut table = div().flex().flex_col().child(table_header(theme, s));
-        let total = app.history.len();
-        for (index, report) in app.history.iter().enumerate() {
+        let total = reports.len();
+        for (index, report) in reports.iter().copied().enumerate() {
             let (status_label, fg, bg) = status_visual(report.status, s, theme);
             let (scope_label, scope_detail) = scope_visual(report, &quick_targets, s);
             let row = div()
@@ -192,9 +240,9 @@ pub fn render_history(
         }
         page = page.child(panel(theme).child(table));
     } else {
-        let total = app.history.len();
+        let total = reports.len();
         let mut cards = div().flex().flex_col();
-        for (index, report) in app.history.iter().enumerate() {
+        for (index, report) in reports.iter().copied().enumerate() {
             let (status_label, fg, bg) = status_visual(report.status, s, theme);
             let (scope_label, scope_detail) = scope_visual(report, &quick_targets, s);
             let metrics = format!(
@@ -274,4 +322,29 @@ fn mono_cell(value: String, width: f32, color: gpui::Rgba, theme: &Theme) -> Div
         .text_size(px(TEXT_SMALL))
         .text_color(color)
         .child(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::strings;
+
+    #[test]
+    fn completed_with_errors_status_uses_warning_colors() {
+        let theme = crate::theme::dark();
+        let s = strings(Language::En);
+        let (label, fg, bg) = status_visual(ScanStatus::CompletedWithErrors, s, theme);
+        assert_eq!(label, "Completed with errors");
+        assert_eq!(fg, theme.warning);
+        assert_eq!(bg, theme.warning_soft);
+        assert_eq!(
+            status_visual(
+                ScanStatus::CompletedWithErrors,
+                strings(Language::Ru),
+                theme
+            )
+            .0,
+            "Завершено с ошибками"
+        );
+    }
 }

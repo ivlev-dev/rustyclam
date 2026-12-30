@@ -1,0 +1,26 @@
+[Unit]
+Description=RustyClam privileged helper (fanotify on-access protection)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rustyclam-helper
+User=root
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectSystem=full
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

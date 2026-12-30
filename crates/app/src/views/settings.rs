@@ -7,7 +7,7 @@ use crate::theme::*;
 use crate::views::Layout;
 use crate::widgets::*;
 use gpui::{ClickEvent, Context, Div, FontWeight, IntoElement, div, prelude::*, px};
-use rustyclam_core::{Language, ThemeMode};
+use rustyclam_protocol::types::{Language, ThemeMode, max_threads};
 
 fn settings_row(
     label: &'static str,
@@ -16,18 +16,13 @@ fn settings_row(
     compact: bool,
     control: impl IntoElement,
 ) -> Div {
-    let mut text = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .max_w(px(460.))
-        .child(
-            div()
-                .text_size(px(TEXT_BODY))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .child(label),
-        );
+    let mut text = div().flex().flex_col().gap(px(3.)).max_w(px(460.)).child(
+        div()
+            .text_size(px(TEXT_BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text)
+            .child(label),
+    );
     if let Some(hint) = hint {
         text = text.child(
             div()
@@ -65,6 +60,7 @@ fn section(title: &'static str, theme: &Theme, rows: Vec<Div>) -> Div {
         .child(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle_row(
     label: &'static str,
     hint: Option<&'static str>,
@@ -112,9 +108,7 @@ fn thread_control(
                 value > 1,
             )
             .when(value > 1, |this| {
-                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    on_change(app, -1, cx)
-                }))
+                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| on_change(app, -1, cx)))
             }),
         )
         .child(
@@ -140,9 +134,7 @@ fn thread_control(
                 value < max,
             )
             .when(value < max, |this| {
-                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    on_change(app, 1, cx)
-                }))
+                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| on_change(app, 1, cx)))
             }),
         )
 }
@@ -289,9 +281,9 @@ pub fn render_settings(
                 max_size > 10,
             )
             .when(max_size > 10, |this| {
-                this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    app.adjust_max_file_size(-1, cx)
-                }))
+                this.on_click(
+                    cx.listener(|app, _: &ClickEvent, _, cx| app.adjust_max_file_size(-1, cx)),
+                )
             }),
         )
         .child(
@@ -317,9 +309,9 @@ pub fn render_settings(
                 max_size < 1000,
             )
             .when(max_size < 1000, |this| {
-                this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    app.adjust_max_file_size(1, cx)
-                }))
+                this.on_click(
+                    cx.listener(|app, _: &ClickEvent, _, cx| app.adjust_max_file_size(1, cx)),
+                )
             }),
         );
 
@@ -334,9 +326,9 @@ pub fn render_settings(
         ControlSize::Small,
         true,
     )
-    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-        app.open_picker(PickerPurpose::ExcludeFolder, cx)
-    }));
+    .on_click(
+        cx.listener(|app, _: &ClickEvent, _, cx| app.open_picker(PickerPurpose::ExcludeFolder, cx)),
+    );
 
     let mut scan_rows = vec![
         toggle_row(
@@ -386,7 +378,7 @@ pub fn render_settings(
                 cx,
                 "scan-threads",
                 app.settings.scan_threads,
-                rustyclam_core::max_threads(),
+                max_threads(),
                 theme,
                 |app, delta, cx| app.adjust_scan_threads(delta, cx),
             ),
@@ -438,9 +430,9 @@ pub fn render_settings(
                         ControlSize::Small,
                         true,
                     )
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                        app.remove_exclude(path.clone(), cx)
-                    })),
+                    .on_click(cx.listener(
+                        move |app, _: &ClickEvent, _, cx| app.remove_exclude(path.clone(), cx),
+                    )),
                 );
             list = list.child(row);
         }
@@ -448,6 +440,11 @@ pub fn render_settings(
     }
     let scan_section = section(s.section_scan, theme, scan_rows);
 
+    let helper_label = if app.system.helper_active {
+        s.helper_active_label
+    } else {
+        s.helper_inactive_label
+    };
     let realtime = section(
         s.section_realtime,
         theme,
@@ -482,27 +479,44 @@ pub fn render_settings(
                     cx,
                     "realtime-threads",
                     app.settings.realtime_threads,
-                    rustyclam_core::max_threads(),
+                    max_threads(),
                     theme,
                     |app, delta, cx| app.adjust_realtime_threads(delta, cx),
                 ),
             ),
+            div()
+                .pb(px(12.))
+                .text_size(px(TEXT_TINY))
+                .text_color(theme.text_muted)
+                .child(helper_label),
         ],
     );
 
     let notifications = section(
         s.section_notifications,
         theme,
-        vec![toggle_row(
-            s.notifications_label,
-            Some(s.notifications_hint),
-            "toggle-notifications",
-            app.settings.notifications,
-            theme,
-            compact,
-            cx,
-            |app, cx| app.toggle_notifications(cx),
-        )],
+        vec![
+            toggle_row(
+                s.notifications_label,
+                Some(s.notifications_hint),
+                "toggle-notifications",
+                app.settings.notifications,
+                theme,
+                compact,
+                cx,
+                |app, cx| app.toggle_notifications(cx),
+            ),
+            toggle_row(
+                s.auto_update_label,
+                Some(s.auto_update_hint),
+                "toggle-auto-update",
+                app.settings.auto_update,
+                theme,
+                compact,
+                cx,
+                |app, cx| app.toggle_auto_update(cx),
+            ),
+        ],
     );
 
     let db_path = app.database_path();

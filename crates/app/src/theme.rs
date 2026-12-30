@@ -1,5 +1,5 @@
 use gpui::{Rgba, Window, WindowAppearance, rgb, rgba};
-use rustyclam_core::ThemeMode;
+use rustyclam_protocol::types::ThemeMode;
 
 pub const FONT_SANS: &str = "IBM Plex Sans";
 pub const FONT_MONO: &str = "IBM Plex Mono";

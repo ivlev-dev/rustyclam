@@ -1,5 +1,6 @@
 use crate::format::format_bytes;
 use crate::i18n::Strings;
+use rustyclam_protocol::types::Language;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,72 +39,117 @@ pub struct PickerState {
     pub entries: Vec<PickerEntry>,
     pub selected_file: Option<PathBuf>,
     pub error: Option<String>,
+    pub loading: bool,
+    load_id: u64,
 }
 
+pub struct PickerLoad {
+    pub id: u64,
+    pub purpose: PickerPurpose,
+    pub dir: PathBuf,
+}
+
+pub fn load_entries(
+    purpose: PickerPurpose,
+    dir: &std::path::Path,
+) -> Result<Vec<PickerEntry>, String> {
+    let read = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let is_dir = metadata.is_dir();
+        if !is_dir && !metadata.is_file() {
+            continue;
+        }
+        if !purpose.is_file_mode() && !is_dir {
+            continue;
+        }
+        let item = PickerEntry {
+            name,
+            path,
+            is_dir,
+            size: if is_dir { 0 } else { metadata.len() },
+        };
+        if is_dir {
+            dirs.push(item);
+        } else {
+            files.push(item);
+        }
+    }
+    dirs.sort_by_key(|a| a.name.to_lowercase());
+    files.sort_by_key(|a| a.name.to_lowercase());
+    dirs.extend(files);
+    Ok(dirs)
+}
+
+#[allow(dead_code)]
 impl PickerState {
+    pub fn pending(purpose: PickerPurpose, current_dir: PathBuf) -> Self {
+        PickerState {
+            purpose,
+            current_dir,
+            entries: Vec::new(),
+            selected_file: None,
+            error: None,
+            loading: true,
+            load_id: 0,
+        }
+    }
+
     pub fn open(purpose: PickerPurpose, start_dir: PathBuf) -> Self {
         let start = if start_dir.is_dir() {
             start_dir
         } else {
             home_dir()
         };
-        let mut state = PickerState {
-            purpose,
-            current_dir: start,
-            entries: Vec::new(),
-            selected_file: None,
-            error: None,
-        };
+        let mut state = PickerState::pending(purpose, start);
         state.reload();
         state
     }
 
-    pub fn reload(&mut self) {
+    pub fn begin_reload(&mut self) -> PickerLoad {
+        self.load_id = self.load_id.wrapping_add(1);
         self.entries.clear();
         self.selected_file = None;
         self.error = None;
-        let read = match std::fs::read_dir(&self.current_dir) {
-            Ok(read) => read,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                return;
-            }
-        };
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            let metadata = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            let is_dir = metadata.is_dir();
-            if !is_dir && !metadata.is_file() {
-                continue;
-            }
-            if !self.purpose.is_file_mode() && !is_dir {
-                continue;
-            }
-            let item = PickerEntry {
-                name,
-                path,
-                is_dir,
-                size: if is_dir { 0 } else { metadata.len() },
-            };
-            if is_dir {
-                dirs.push(item);
-            } else {
-                files.push(item);
-            }
+        self.loading = true;
+        PickerLoad {
+            id: self.load_id,
+            purpose: self.purpose,
+            dir: self.current_dir.clone(),
         }
-        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        self.entries = dirs;
-        self.entries.extend(files);
+    }
+
+    pub fn apply_reload(&mut self, load_id: u64, result: Result<Vec<PickerEntry>, String>) {
+        if load_id != self.load_id {
+            return;
+        }
+        self.loading = false;
+        match result {
+            Ok(entries) => self.entries = entries,
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn reload(&mut self) {
+        self.load_id = self.load_id.wrapping_add(1);
+        self.entries.clear();
+        self.selected_file = None;
+        self.error = None;
+        self.loading = false;
+        match load_entries(self.purpose, &self.current_dir) {
+            Ok(entries) => self.entries = entries,
+            Err(error) => self.error = Some(error),
+        }
     }
 
     pub fn navigate(&mut self, dir: PathBuf) {
@@ -160,7 +206,7 @@ pub fn picker_confirm_label(purpose: PickerPurpose, s: &Strings) -> &'static str
     }
 }
 
-pub fn entry_size_label(entry: &PickerEntry, language: rustyclam_core::Language) -> String {
+pub fn entry_size_label(entry: &PickerEntry, language: Language) -> String {
     if entry.is_dir {
         String::new()
     } else {
@@ -191,7 +237,11 @@ mod tests {
         std::fs::write(root.join("file.txt"), b"data").unwrap();
         std::fs::write(root.join(".hidden"), b"data").unwrap();
         let picker = PickerState::open(PickerPurpose::ScanFolder, root.clone());
-        let names: Vec<&str> = picker.entries.iter().map(|entry| entry.name.as_str()).collect();
+        let names: Vec<&str> = picker
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
         assert_eq!(names, vec!["Alpha", "beta"]);
         assert!(picker.entries.iter().all(|entry| entry.is_dir));
         let _ = std::fs::remove_dir_all(&root);
@@ -204,7 +254,11 @@ mod tests {
         std::fs::write(root.join("a.txt"), b"hello").unwrap();
         std::fs::write(root.join("b.bin"), b"hello").unwrap();
         let picker = PickerState::open(PickerPurpose::ScanFile, root.clone());
-        let names: Vec<&str> = picker.entries.iter().map(|entry| entry.name.as_str()).collect();
+        let names: Vec<&str> = picker
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
         assert_eq!(names, vec!["zeta", "a.txt", "b.bin"]);
         assert_eq!(picker.entries[1].size, 5);
         let _ = std::fs::remove_dir_all(&root);
@@ -250,6 +304,8 @@ mod tests {
             entries: Vec::new(),
             selected_file: None,
             error: None,
+            loading: false,
+            load_id: 0,
         };
         picker.reload();
         assert!(picker.error.is_some());

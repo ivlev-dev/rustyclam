@@ -85,6 +85,7 @@ fn palette(theme: &Theme, kind: ButtonKind) -> ButtonPalette {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn button(
     app: &RustyClamApp,
     cx: &mut Context<RustyClamApp>,
@@ -146,9 +147,7 @@ pub fn button(
         let icon_element = icon(icon_name, icon_size, colors.fg).with_spring(
             SharedString::from(format!("icon-{id}")),
             hover_spring(hovered),
-            move |svg, phase| {
-                svg.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0))
-            },
+            move |svg, phase| svg.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0)),
         );
         element = element.child(icon_element);
     }
@@ -157,14 +156,13 @@ pub fn button(
             .with_spring(
                 SharedString::from(format!("fg-{id}")),
                 hover_spring(hovered),
-                move |text, phase| {
-                    text.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0))
-                },
+                move |text, phase| text.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0)),
             )
             .child(label),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     app: &RustyClamApp,
     cx: &mut Context<RustyClamApp>,
@@ -207,9 +205,7 @@ pub fn icon_button(
     let icon_element = icon(icon_name, icon_size, colors.fg).with_spring(
         SharedString::from(format!("icon-{id}")),
         hover_spring(hovered),
-        move |svg, phase| {
-            svg.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0))
-        },
+        move |svg, phase| svg.text_color(lerp_color(colors.fg, colors.fg_hover, phase.0)),
     );
     let id_hover = id.clone();
     div()
@@ -253,7 +249,12 @@ pub fn dot(color: Rgba, size: f32) -> Div {
     div().size(px(size)).rounded_full().bg(color).flex_none()
 }
 
-pub fn toggle(id: impl Into<SharedString>, checked: bool, theme: &Theme, enabled: bool) -> Stateful<Div> {
+pub fn toggle(
+    id: impl Into<SharedString>,
+    checked: bool,
+    theme: &Theme,
+    enabled: bool,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     let theme = *theme;
     let track = div()
@@ -336,7 +337,11 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         let is_active = value == selected;
         let id = SharedString::from(format!("{id_prefix}-{index}"));
         let hovered = !is_active && app.is_hovered(&id);
-        let fg = if is_active { theme.text } else { theme.text_muted };
+        let fg = if is_active {
+            theme.text
+        } else {
+            theme.text_muted
+        };
         let fg_hover = theme.text;
         let background = div()
             .absolute()
@@ -384,9 +389,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             item = item.child(icon(icon_name, 14.0, fg).with_spring(
                 SharedString::from(format!("seg-icon-{id}")),
                 hover_spring(hovered),
-                move |svg, phase| {
-                    svg.text_color(lerp_color(fg, fg_hover, phase.0))
-                },
+                move |svg, phase| svg.text_color(lerp_color(fg, fg_hover, phase.0)),
             ));
         }
         item = item.child(
@@ -394,9 +397,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .with_spring(
                     SharedString::from(format!("seg-fg-{id}")),
                     hover_spring(hovered),
-                    move |text, phase| {
-                        text.text_color(lerp_color(fg, fg_hover, phase.0))
-                    },
+                    move |text, phase| text.text_color(lerp_color(fg, fg_hover, phase.0)),
                 )
                 .child(segment.label),
         );
@@ -405,7 +406,11 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     container
 }
 
-pub fn screen_header(title: impl Into<SharedString>, subtitle: impl Into<SharedString>, theme: &Theme) -> Div {
+pub fn screen_header(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -481,7 +486,11 @@ pub fn modal_card(theme: &Theme, width: f32) -> Stateful<Div> {
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
-pub fn stat_block(label: impl Into<SharedString>, value: impl Into<SharedString>, theme: &Theme) -> Div {
+pub fn stat_block(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
     div()
         .flex()
         .flex_col()

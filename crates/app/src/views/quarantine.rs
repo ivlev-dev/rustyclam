@@ -6,7 +6,7 @@ use crate::theme::*;
 use crate::views::{Layout, empty_state, screen_title_row};
 use crate::widgets::*;
 use gpui::{ClickEvent, Context, Div, FontWeight, SharedString, div, prelude::*, px};
-use rustyclam_core::{Language, QuarantineEntry};
+use rustyclam_protocol::types::{Language, QuarantineEntry};
 
 fn entry_actions(
     app: &RustyClamApp,
@@ -30,9 +30,7 @@ fn entry_actions(
         ControlSize::Small,
         true,
     )
-    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-        app.ask_restore(&for_restore, cx)
-    }));
+    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.ask_restore(&for_restore, cx)));
     let delete = if show_delete_label {
         button(
             app,
@@ -57,9 +55,8 @@ fn entry_actions(
             true,
         )
     };
-    let delete = delete.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-        app.ask_delete(&for_delete, cx)
-    }));
+    let delete = delete
+        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.ask_delete(&for_delete, cx)));
     div()
         .flex()
         .items_center()

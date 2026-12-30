@@ -22,6 +22,8 @@ pub enum CoreError {
     Update(String),
     #[error("cannot restore entry: {0}")]
     Restore(String),
+    #[error("settings file is corrupted; backup saved to {}", .0.display())]
+    CorruptedSettings(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

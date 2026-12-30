@@ -1,26 +1,79 @@
 use crate::format::file_name;
 use crate::i18n::{Strings, format as fmt, strings};
-use crate::picker::{PickerPurpose, PickerState, home_dir};
+use crate::picker::{PickerEntry, PickerPurpose, PickerState, home_dir, load_entries};
 use crate::theme::Theme;
 use crate::widgets::ToastKind;
-use async_channel::unbounded;
+use async_channel::{Sender, unbounded};
 use chrono::{DateTime, Utc};
 use gpui::{Context, Render, SharedString, Window, prelude::*};
-use rustyclam_core::{
-    AppPaths, AppSettings, DesktopNotifier, Detection, EngineInfo, HistoryStore, Language,
-    Notifier, Quarantine, QuarantineEntry, ScanConfig, ScanEvent, ScanReport, ScanStatus,
-    SettingsStore, ThemeMode, UpdateProgress, UpdateStage, default_database_path, new_scan_id,
-    quick_scan_targets,
+use rustyclam_protocol::client as daemon_client;
+use rustyclam_protocol::ipc::{Listener, Stream};
+use rustyclam_protocol::paths::{AppPaths, default_database_path, quick_scan_targets};
+use rustyclam_protocol::protocol::{
+    EngineStatusWire, RealtimeEvent, Request, ServerMessage, SystemStatus,
 };
-use rustyclam_daemon::client as daemon_client;
-use rustyclam_daemon::protocol::{
-    DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ServerMessage,
+use rustyclam_protocol::types::{
+    AppSettings, Detection, EngineInfo, Language, QuarantineEntry, ScanConfig, ScanEvent,
+    ScanReport, ScanStatus, ThemeMode, UpdateOutcome, UpdateProgress, UpdateStage, max_threads,
+    new_scan_id,
 };
-use std::io::{BufReader, Read};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const STALE_DATABASE_AGE_SECS: u64 = 3 * 24 * 60 * 60;
+const SCAN_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const UPDATE_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MIN_RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
+const STABLE_CONNECTION: Duration = Duration::from_secs(10);
+
+pub fn acquire_ui_lock(paths: &AppPaths) -> io::Result<File> {
+    paths.ensure_dirs()?;
+    let lock_path = paths.ui_lock_path();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another RustyClam instance is already running",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+pub fn database_is_stale(system: &SystemStatus) -> bool {
+    system
+        .database_age_secs
+        .is_some_and(|age| age > STALE_DATABASE_AGE_SECS)
+}
+
+fn daemon_binary() -> PathBuf {
+    let name = format!("rustyclamd{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        let candidate = parent.join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -74,7 +127,10 @@ pub enum ScanRuntime {
 
 impl ScanRuntime {
     pub fn is_scanning(&self) -> bool {
-        matches!(self, ScanRuntime::Preparing { .. } | ScanRuntime::Running(_))
+        matches!(
+            self,
+            ScanRuntime::Preparing { .. } | ScanRuntime::Running(_)
+        )
     }
 }
 
@@ -93,6 +149,7 @@ pub enum UpdateState {
 pub enum EventKind {
     ScanClean,
     ScanThreats { count: usize },
+    ScanCompletedWithErrors,
     ScanCancelled,
     ScanFailed,
     UpdateUpdated,
@@ -194,12 +251,22 @@ enum ScanMessage {
 
 enum UpdateMessage {
     Progress(UpdateProgress),
-    Finished(Result<rustyclam_core::UpdateOutcome, String>),
+    Finished(Result<UpdateOutcome, String>),
 }
 
 enum DaemonInbound {
     Message(ServerMessage),
     Disconnected(String),
+    SettingsOutcome {
+        revision: u64,
+        settings: AppSettings,
+        result: Result<(), String>,
+    },
+}
+
+struct SettingsSaveRequest {
+    revision: u64,
+    settings: AppSettings,
 }
 
 enum UiSignal {
@@ -207,17 +274,28 @@ enum UiSignal {
     QuickScan,
 }
 
+fn read_ui_signal(mut stream: Stream) -> UiSignal {
+    let mut buffer = [0u8; 64];
+    let count = stream.read(&mut buffer).unwrap_or(0);
+    let command = String::from_utf8_lossy(&buffer[..count]);
+    if command.contains("scan-quick") {
+        UiSignal::QuickScan
+    } else {
+        UiSignal::Activate
+    }
+}
+
 pub struct RustyClamApp {
-    pub(crate) settings_store: SettingsStore,
     pub(crate) settings: AppSettings,
-    pub(crate) history_store: HistoryStore,
-    pub(crate) quarantine: Quarantine,
+    pub(crate) system: SystemStatus,
     pub(crate) screen: Screen,
     pub(crate) engine: EngineState,
     pub(crate) quarantine_entries: Vec<QuarantineEntry>,
     pub(crate) history: Vec<ScanReport>,
+    pub(crate) system_reports: Vec<ScanReport>,
     pub(crate) scan_scope: ScanScope,
     pub(crate) custom_paths: Vec<PathBuf>,
+    custom_path_dirs: Vec<(PathBuf, bool)>,
     pub(crate) scan: ScanRuntime,
     pub(crate) update: UpdateState,
     pub(crate) events: Vec<EventItem>,
@@ -228,7 +306,16 @@ pub struct RustyClamApp {
     pub(crate) hovered: Option<SharedString>,
     socket_path: PathBuf,
     daemon_program: PathBuf,
+    inbound_tx: Option<Sender<DaemonInbound>>,
+    settings_tx: Option<Sender<SettingsSaveRequest>>,
+    settings_confirmed: AppSettings,
+    settings_revision: u64,
+    settings_touched: bool,
+    settings_loaded: bool,
+    settings_saved_revision: Option<u64>,
+    quick_scan_targets: Vec<PathBuf>,
     current_scan_id: Option<String>,
+    scan_cancelling: bool,
     auto_scan_pending: bool,
     auto_scan_target: Option<PathBuf>,
     pending_quick_scan: bool,
@@ -236,41 +323,26 @@ pub struct RustyClamApp {
 
 impl RustyClamApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let paths = AppPaths::discover().unwrap_or_else(|_| {
-            AppPaths::with_root(home_dir().join(".rustyclam"))
-        });
+        let paths = AppPaths::discover()
+            .unwrap_or_else(|| AppPaths::with_root(home_dir().join(".rustyclam")));
         let _ = paths.ensure_dirs();
-        let settings_store = SettingsStore::new(paths.settings_file());
-        let settings = settings_store.load().unwrap_or_default();
-        let history_store = HistoryStore::new(paths.history_file());
-        let history = history_store.load().unwrap_or_default();
-        let quarantine = Quarantine::new(paths.quarantine_dir());
-        let quarantine_entries = quarantine.list().unwrap_or_default();
-        let events: Vec<EventItem> = history
-            .iter()
-            .take(8)
-            .map(|report| EventItem {
-                at: report.finished_at,
-                kind: event_kind_from_report(report),
-            })
-            .collect();
         let socket_path = paths.socket_path();
-        let daemon_program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustyclam"));
+        let daemon_program = daemon_binary();
 
         let mut app = RustyClamApp {
-            settings_store,
-            settings,
-            history_store,
-            quarantine,
+            settings: AppSettings::default(),
+            system: SystemStatus::default(),
             screen: Screen::Overview,
             engine: EngineState::Loading { percent: None },
-            quarantine_entries,
-            history,
+            quarantine_entries: Vec::new(),
+            history: Vec::new(),
+            system_reports: Vec::new(),
             scan_scope: ScanScope::Quick,
             custom_paths: Vec::new(),
+            custom_path_dirs: Vec::new(),
             scan: ScanRuntime::Idle,
             update: UpdateState::Idle,
-            events,
+            events: Vec::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
             confirm: None,
@@ -278,38 +350,67 @@ impl RustyClamApp {
             hovered: None,
             socket_path,
             daemon_program,
+            inbound_tx: None,
+            settings_tx: None,
+            settings_confirmed: AppSettings::default(),
+            settings_revision: 0,
+            settings_touched: false,
+            settings_loaded: false,
+            settings_saved_revision: None,
+            quick_scan_targets: quick_scan_targets(),
             current_scan_id: None,
-            auto_scan_pending: std::env::var("RUSTYCLAM_AUTO_SCAN").ok().as_deref() == Some("quick"),
+            scan_cancelling: false,
+            auto_scan_pending: std::env::var("RUSTYCLAM_AUTO_SCAN").ok().as_deref()
+                == Some("quick"),
             auto_scan_target: std::env::var_os("RUSTYCLAM_AUTO_TARGET").map(PathBuf::from),
             pending_quick_scan: false,
         };
-        app.sync_autostart();
         app.connect_to_daemon(cx);
+        app.start_settings_worker();
         app.apply_debug_env(cx);
         app
     }
 
-    pub fn start_single_instance(&mut self, window: &mut Window, cx: &mut Context<Self>, socket_path: PathBuf) {
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = match UnixListener::bind(&socket_path) {
-            Ok(listener) => listener,
-            Err(_) => return,
+    fn start_settings_worker(&mut self) {
+        let Some(outbound_tx) = self.inbound_tx.clone() else {
+            return;
         };
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        let socket = self.socket_path.clone();
+        let (tx, rx) = unbounded::<SettingsSaveRequest>();
+        self.settings_tx = Some(tx);
+        std::thread::spawn(move || {
+            while let Ok(mut request) = rx.recv_blocking() {
+                while let Ok(next) = rx.try_recv() {
+                    request = next;
+                }
+                let result = request_ack(
+                    &socket,
+                    &Request::SaveSettings {
+                        settings: request.settings.clone(),
+                    },
+                );
+                let _ = outbound_tx.try_send(DaemonInbound::SettingsOutcome {
+                    revision: request.revision,
+                    settings: request.settings,
+                    result,
+                });
+            }
+        });
+    }
+
+    pub fn start_single_instance(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        listener: Listener,
+    ) {
         let (tx, rx) = unbounded::<UiSignal>();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else {
+            loop {
+                let Ok(stream) = listener.accept() else {
                     continue;
                 };
-                let mut buffer = [0u8; 64];
-                let count = stream.read(&mut buffer).unwrap_or(0);
-                let command = String::from_utf8_lossy(&buffer[..count]);
-                let signal = if command.contains("scan-quick") {
-                    UiSignal::QuickScan
-                } else {
-                    UiSignal::Activate
-                };
+                let signal = read_ui_signal(stream);
                 if tx.try_send(signal).is_err() {
                     break;
                 }
@@ -356,55 +457,94 @@ impl RustyClamApp {
         self.hovered.as_deref() == Some(id)
     }
 
-    fn sync_autostart(&self) {
-        let _ = rustyclam_daemon::autostart::set_enabled(
-            &self.daemon_program,
-            "--daemon",
-            self.settings.autostart,
-        );
-    }
-
     fn connect_to_daemon(&mut self, cx: &mut Context<Self>) {
         let socket_path = self.socket_path.clone();
         let program = self.daemon_program.clone();
         let (tx, rx) = unbounded::<DaemonInbound>();
+        self.inbound_tx = Some(tx.clone());
         std::thread::spawn(move || {
             let mut announced_error = false;
+            let mut backoff = MIN_RECONNECT_BACKOFF;
             loop {
-                if let Err(error) = daemon_client::ensure_running(&socket_path, &program, Some("--daemon")) {
+                if let Err(error) = daemon_client::ensure_running(&socket_path, &program, None) {
                     if !announced_error {
                         announced_error = true;
-                        let _ = tx.try_send(DaemonInbound::Disconnected(error.to_string()));
+                        if tx
+                            .try_send(DaemonInbound::Disconnected(error.to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(backoff);
+                    backoff = next_backoff(backoff);
                     continue;
                 }
-                let Ok(stream) = daemon_client::connect(&socket_path) else {
-                    std::thread::sleep(Duration::from_millis(120));
-                    continue;
+                let stream = match daemon_client::connect(&socket_path) {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
                 };
-                let Ok(mut writer) = stream.try_clone() else {
-                    std::thread::sleep(Duration::from_millis(120));
-                    continue;
+                let mut writer = match stream.try_clone() {
+                    Ok(writer) => writer,
+                    Err(_) => {
+                        std::thread::sleep(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
                 };
                 if daemon_client::send_request(&mut writer, &Request::Subscribe).is_err() {
-                    std::thread::sleep(Duration::from_millis(120));
+                    std::thread::sleep(backoff);
+                    backoff = next_backoff(backoff);
                     continue;
                 }
-                announced_error = false;
+                let connected_at = Instant::now();
+                let request_socket = socket_path.clone();
+                let request_tx = tx.clone();
+                std::thread::spawn(move || {
+                    for request in [
+                        Request::Status,
+                        Request::GetSettings,
+                        Request::HistoryList,
+                        Request::SystemReports,
+                        Request::QuarantineList,
+                    ] {
+                        if let Ok(message) = daemon_client::request_once(&request_socket, &request)
+                            && request_tx
+                                .try_send(DaemonInbound::Message(message))
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
                 let mut reader = BufReader::new(stream);
-                loop {
+                let disconnect_message = loop {
                     match daemon_client::read_message(&mut reader) {
                         Ok(Some(message)) => {
                             if tx.try_send(DaemonInbound::Message(message)).is_err() {
                                 return;
                             }
                         }
-                        Ok(None) => break,
-                        Err(_) => break,
+                        Ok(None) => break String::from("daemon closed the connection"),
+                        Err(error) => break error.to_string(),
                     }
+                };
+                if tx
+                    .try_send(DaemonInbound::Disconnected(disconnect_message))
+                    .is_err()
+                {
+                    return;
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                announced_error = true;
+                if connected_at.elapsed() >= STABLE_CONNECTION {
+                    backoff = MIN_RECONNECT_BACKOFF;
+                }
+                std::thread::sleep(backoff);
+                backoff = next_backoff(backoff);
             }
         });
         cx.spawn(async move |this, cx| {
@@ -422,35 +562,83 @@ impl RustyClamApp {
         cx.notify();
     }
 
+    fn apply_engine_status(&mut self, status: EngineStatusWire, cx: &mut Context<Self>) {
+        let ready = matches!(status, EngineStatusWire::Ready { .. });
+        self.engine = match status {
+            EngineStatusWire::Loading { percent } => EngineState::Loading { percent },
+            EngineStatusWire::Ready { info } => EngineState::Ready(info),
+            EngineStatusWire::Unavailable { message } => EngineState::Unavailable(message),
+        };
+        if ready && self.auto_scan_pending {
+            self.auto_scan_pending = false;
+            match self.auto_scan_target.take() {
+                Some(target) => {
+                    self.scan_scope = ScanScope::Custom;
+                    let is_dir = target.is_dir();
+                    self.custom_paths = vec![target.clone()];
+                    self.custom_path_dirs = vec![(target, is_dir)];
+                    self.screen = Screen::Scan;
+                    self.start_scan(cx);
+                }
+                None => self.start_quick_scan(cx),
+            }
+        } else if ready && self.pending_quick_scan && !self.is_scanning() {
+            self.pending_quick_scan = false;
+            self.start_quick_scan(cx);
+        }
+    }
+
     fn handle_daemon_inbound(&mut self, inbound: DaemonInbound, cx: &mut Context<Self>) {
         match inbound {
             DaemonInbound::Message(ServerMessage::Engine { status }) => {
-                let ready = matches!(status, EngineStatusWire::Ready { .. });
-                self.engine = match status {
-                    EngineStatusWire::Loading { percent } => EngineState::Loading { percent },
-                    EngineStatusWire::Ready { info } => EngineState::Ready(info),
-                    EngineStatusWire::Unavailable { message } => EngineState::Unavailable(message),
-                };
-                if ready && self.auto_scan_pending {
-                    self.auto_scan_pending = false;
-                    match self.auto_scan_target.take() {
-                        Some(target) => {
-                            self.scan_scope = ScanScope::Custom;
-                            self.custom_paths = vec![target];
-                            self.screen = Screen::Scan;
-                            self.start_scan(cx);
-                        }
-                        None => self.start_quick_scan(cx),
-                    }
-                } else if ready && self.pending_quick_scan && !self.is_scanning() {
-                    self.pending_quick_scan = false;
-                    self.start_quick_scan(cx);
+                self.apply_engine_status(status, cx);
+            }
+            DaemonInbound::Message(ServerMessage::Status { engine, system }) => {
+                self.system = system;
+                self.apply_engine_status(engine, cx);
+            }
+            DaemonInbound::Message(ServerMessage::Settings { settings }) => {
+                let loaded_before = self.settings_loaded;
+                apply_loaded_settings(
+                    &mut self.settings,
+                    &mut self.settings_confirmed,
+                    self.settings_touched,
+                    loaded_before,
+                    self.settings_saved_revision.is_some(),
+                    settings,
+                );
+                self.settings_loaded = true;
+            }
+            DaemonInbound::Message(ServerMessage::Error { message }) => {
+                let s = self.strings();
+                let text = fmt(s.daemon_error, &[("error", &message)]);
+                self.push_toast(text, ToastKind::Error, cx);
+            }
+            DaemonInbound::Message(ServerMessage::History { reports }) => {
+                if self.events.is_empty() {
+                    self.events = reports
+                        .iter()
+                        .take(8)
+                        .map(|report| EventItem {
+                            at: report.finished_at,
+                            kind: event_kind_from_report(report),
+                        })
+                        .collect();
                 }
+                self.history = reports;
+            }
+            DaemonInbound::Message(ServerMessage::QuarantineList { entries }) => {
+                self.quarantine_entries = entries;
+            }
+            DaemonInbound::Message(ServerMessage::Reports { reports }) => {
+                self.system_reports = reports;
             }
             DaemonInbound::Message(ServerMessage::Realtime { event }) => {
                 let s = self.strings();
                 match event {
-                    RealtimeEvent::Quarantined { file_name: name, .. } => {
+                    RealtimeEvent::Quarantined {
+                        file_name: name, ..
+                    } => {
                         self.refresh_quarantine();
                         self.push_event(EventKind::RealtimeQuarantined { name: name.clone() }, cx);
                         self.push_toast(
@@ -475,6 +663,24 @@ impl RustyClamApp {
             DaemonInbound::Disconnected(message) => {
                 self.engine = EngineState::Unavailable(message);
             }
+            DaemonInbound::SettingsOutcome {
+                revision,
+                settings,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.settings_confirmed = settings;
+                    self.settings_saved_revision = Some(revision);
+                }
+                Err(error) => {
+                    if revision == self.settings_revision {
+                        self.settings = self.settings_confirmed.clone();
+                        let s = self.strings();
+                        let text = fmt(s.settings_save_failed, &[("error", &error)]);
+                        self.push_toast(text, ToastKind::Error, cx);
+                    }
+                }
+            },
         }
     }
 
@@ -521,6 +727,10 @@ impl RustyClamApp {
         self.scan.is_scanning()
     }
 
+    pub fn is_cancelling(&self) -> bool {
+        self.scan_cancelling && self.scan.is_scanning()
+    }
+
     pub fn is_updating(&self) -> bool {
         matches!(self.update, UpdateState::Running(_))
     }
@@ -531,7 +741,9 @@ impl RustyClamApp {
 
     pub fn loading_text(&self, s: &Strings) -> String {
         match &self.engine {
-            EngineState::Loading { percent: Some(percent) } => {
+            EngineState::Loading {
+                percent: Some(percent),
+            } => {
                 if *percent >= 85 {
                     format!("{} {percent}%", s.database_compiling)
                 } else {
@@ -556,21 +768,6 @@ impl RustyClamApp {
         }
     }
 
-    fn current_daemon_config(&self) -> DaemonConfig {
-        DaemonConfig::from_settings(&self.settings, self.database_path())
-    }
-
-    fn send_config(&mut self, cx: &mut Context<Self>) {
-        let config = self.current_daemon_config();
-        let socket = self.socket_path.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut stream) = daemon_client::connect(&socket) {
-                let _ = daemon_client::send_request(&mut stream, &Request::SetConfig { config });
-            }
-        });
-        cx.notify();
-    }
-
     pub fn set_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
         if self.screen != screen {
             self.screen = screen;
@@ -590,7 +787,15 @@ impl RustyClamApp {
 
     pub fn remove_custom_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.custom_paths.retain(|item| item != path);
+        self.custom_path_dirs.retain(|(item, _)| item != path);
         cx.notify();
+    }
+
+    pub fn custom_path_is_dir(&self, path: &Path) -> bool {
+        self.custom_path_dirs
+            .iter()
+            .find_map(|(item, is_dir)| (item == path).then_some(*is_dir))
+            .unwrap_or(false)
     }
 
     pub fn start_quick_scan(&mut self, cx: &mut Context<Self>) {
@@ -608,7 +813,7 @@ impl RustyClamApp {
             return;
         }
         let targets = match self.scan_scope {
-            ScanScope::Quick => quick_scan_targets(),
+            ScanScope::Quick => self.quick_scan_targets.clone(),
             ScanScope::Custom => self.custom_paths.clone(),
         };
         if targets.is_empty() {
@@ -619,6 +824,7 @@ impl RustyClamApp {
         let id = new_scan_id();
         let config = ScanConfig::from(&self.settings.scan);
         self.current_scan_id = Some(id.clone());
+        self.scan_cancelling = false;
         self.scan = ScanRuntime::Preparing {
             targets: targets.clone(),
         };
@@ -635,10 +841,13 @@ impl RustyClamApp {
             let mut stream = match daemon_client::connect(&socket) {
                 Ok(stream) => stream,
                 Err(error) => {
-                    let _ = tx.try_send(ScanMessage::Failed(format!("daemon unavailable: {error}")));
+                    let _ =
+                        tx.try_send(ScanMessage::Failed(format!("daemon unavailable: {error}")));
                     return;
                 }
             };
+            let _ = stream.set_read_timeout(Some(SCAN_READ_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT));
             if let Err(error) = daemon_client::send_request(&mut stream, &request) {
                 let _ = tx.try_send(ScanMessage::Failed(error.to_string()));
                 return;
@@ -663,7 +872,7 @@ impl RustyClamApp {
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.try_send(ScanMessage::Failed(error.to_string()));
+                        let _ = tx.try_send(ScanMessage::Failed(stream_error_text(&error)));
                         break;
                     }
                 }
@@ -686,10 +895,7 @@ impl RustyClamApp {
                 });
                 let urgent = finished
                     || batch.iter().any(|message| {
-                        matches!(
-                            message,
-                            ScanMessage::Event(ScanEvent::Detected { .. })
-                        )
+                        matches!(message, ScanMessage::Event(ScanEvent::Detected { .. }))
                     });
                 let alive = this.update(cx, |app, cx| {
                     for message in batch {
@@ -756,6 +962,7 @@ impl RustyClamApp {
             },
             ScanMessage::Failed(message) => {
                 self.current_scan_id = None;
+                self.scan_cancelling = false;
                 let s = self.strings();
                 let toast_text = fmt(s.scan_failed, &[("error", &message)]);
                 self.scan = ScanRuntime::Failed(message);
@@ -766,10 +973,8 @@ impl RustyClamApp {
     }
 
     fn finish_scan(&mut self, report: ScanReport, cx: &mut Context<Self>) {
-        if let Err(error) = self.history_store.append(&report) {
-            self.push_toast(error.to_string(), ToastKind::Error, cx);
-        }
-        self.history = self.history_store.load().unwrap_or_else(|_| vec![report.clone()]);
+        self.history.retain(|item| item.id != report.id);
+        self.history.insert(0, report.clone());
         self.events.insert(
             0,
             EventItem {
@@ -779,8 +984,11 @@ impl RustyClamApp {
         );
         self.events.truncate(60);
         self.current_scan_id = None;
+        self.scan_cancelling = false;
         let status = report.status;
         let threats = report.detections.len();
+        let files = report.files_scanned;
+        let errors = report.errors;
         self.scan = ScanRuntime::Finished(report);
 
         let s = self.strings();
@@ -793,19 +1001,36 @@ impl RustyClamApp {
                 let body = fmt(s.scan_done_threats, &[("n", &threats.to_string())]);
                 self.send_notification(body);
             }
+            ScanStatus::CompletedWithErrors => {
+                let body = fmt(
+                    s.scan_done_completed_with_errors,
+                    &[
+                        ("files", &files.to_string()),
+                        ("errors", &errors.to_string()),
+                    ],
+                );
+                self.send_notification(body);
+            }
             ScanStatus::Cancelled | ScanStatus::Failed => {}
         }
+        self.refresh_history();
         cx.notify();
     }
 
     pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scan_cancelling {
+            return;
+        }
         if let Some(id) = &self.current_scan_id {
+            self.scan_cancelling = true;
             let socket = self.socket_path.clone();
             let id = id.clone();
             std::thread::spawn(move || {
-                if let Ok(mut stream) = daemon_client::connect(&socket) {
-                    let _ = daemon_client::send_request(&mut stream, &Request::Cancel { id });
-                }
+                let _ = daemon_client::request_once_timeout(
+                    &socket,
+                    &Request::Cancel { id },
+                    Duration::from_secs(5),
+                );
             });
             cx.notify();
         }
@@ -833,6 +1058,8 @@ impl RustyClamApp {
                     return;
                 }
             };
+            let _ = stream.set_read_timeout(Some(UPDATE_READ_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT));
             if let Err(error) = daemon_client::send_request(&mut stream, &Request::Update) {
                 let _ = tx.try_send(UpdateMessage::Finished(Err(error.to_string())));
                 return;
@@ -859,7 +1086,8 @@ impl RustyClamApp {
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.try_send(UpdateMessage::Finished(Err(error.to_string())));
+                        let _ =
+                            tx.try_send(UpdateMessage::Finished(Err(stream_error_text(&error))));
                         break;
                     }
                 }
@@ -905,6 +1133,7 @@ impl RustyClamApp {
                 self.push_event(event, cx);
                 self.push_toast(toast, ToastKind::Success, cx);
                 self.send_notification(toast.to_string());
+                self.request_daemon(Request::Status);
             }
             UpdateMessage::Finished(Err(error)) => {
                 self.update = UpdateState::Idle;
@@ -921,9 +1150,13 @@ impl RustyClamApp {
         if !self.settings.notifications {
             return;
         }
-        let title = self.strings().app_name.to_string();
         std::thread::spawn(move || {
-            DesktopNotifier.notify(&title, &body);
+            let _ = notify_rust::Notification::new()
+                .appname("RustyClam")
+                .summary("RustyClam")
+                .body(&body)
+                .timeout(notify_rust::Timeout::Milliseconds(6000))
+                .show();
         });
     }
 
@@ -969,8 +1202,24 @@ impl RustyClamApp {
         cx.notify();
     }
 
+    fn request_daemon(&self, request: Request) {
+        let Some(tx) = self.inbound_tx.clone() else {
+            return;
+        };
+        let socket = self.socket_path.clone();
+        std::thread::spawn(move || {
+            if let Ok(message) = daemon_client::request_once(&socket, &request) {
+                let _ = tx.try_send(DaemonInbound::Message(message));
+            }
+        });
+    }
+
     pub fn refresh_quarantine(&mut self) {
-        self.quarantine_entries = self.quarantine.list().unwrap_or_default();
+        self.request_daemon(Request::QuarantineList);
+    }
+
+    fn refresh_history(&mut self) {
+        self.request_daemon(Request::HistoryList);
     }
 
     pub fn ask_quarantine(&mut self, detection: Detection, cx: &mut Context<Self>) {
@@ -1057,19 +1306,9 @@ impl RustyClamApp {
         let Some(dialog) = self.confirm.take() else {
             return;
         };
-        let s = self.strings();
         match dialog.action {
             ConfirmAction::ClearHistory => {
-                match self.history_store.clear() {
-                    Ok(()) => {
-                        self.history.clear();
-                        self.push_toast(s.history_cleared_toast, ToastKind::Success, cx);
-                    }
-                    Err(error) => {
-                        self.push_toast(error.to_string(), ToastKind::Error, cx);
-                    }
-                }
-                cx.notify();
+                self.clear_history(cx);
             }
             ConfirmAction::Quarantine {
                 path,
@@ -1095,8 +1334,35 @@ impl RustyClamApp {
         }
     }
 
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        let socket = self.socket_path.clone();
+        let (tx, rx) = unbounded::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let result = request_ack(&socket, &Request::HistoryClear);
+            let _ = tx.try_send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    let s = app.strings();
+                    match result {
+                        Ok(()) => {
+                            app.history.clear();
+                            app.push_toast(s.history_cleared_toast, ToastKind::Success, cx);
+                        }
+                        Err(error) => {
+                            app.push_toast(error, ToastKind::Error, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn run_background_action(&mut self, action: BackgroundAction, cx: &mut Context<Self>) {
-        let quarantine = self.quarantine.clone();
+        let socket = self.socket_path.clone();
         let (tx, rx) = unbounded::<BackgroundOutcome>();
         std::thread::spawn(move || {
             let outcome = match action {
@@ -1105,10 +1371,7 @@ impl RustyClamApp {
                     signature,
                     file_name,
                 } => {
-                    let result = quarantine
-                        .add(&path, &signature)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string());
+                    let result = quarantine_add(&socket, &path, &signature);
                     BackgroundOutcome::Quarantine {
                         path,
                         signature,
@@ -1120,20 +1383,17 @@ impl RustyClamApp {
                     let mut results = Vec::with_capacity(detections.len());
                     for detection in detections {
                         let name = file_name(&detection.path);
-                        let result = quarantine
-                            .add(&detection.path, &detection.signature)
-                            .map(|_| ())
-                            .map_err(|error| error.to_string());
+                        let result = quarantine_add(&socket, &detection.path, &detection.signature);
                         results.push((detection.path, detection.signature, name, result));
                     }
                     BackgroundOutcome::QuarantineAll { results }
                 }
                 BackgroundAction::Restore { id, file_name } => {
-                    let result = quarantine.restore(&id).map_err(|error| error.to_string());
+                    let result = quarantine_restore(&socket, &id);
                     BackgroundOutcome::Restore { file_name, result }
                 }
                 BackgroundAction::Delete { id, file_name } => {
-                    let result = quarantine.delete(&id).map_err(|error| error.to_string());
+                    let result = quarantine_delete(&socket, &id);
                     BackgroundOutcome::Delete { file_name, result }
                 }
             };
@@ -1164,6 +1424,7 @@ impl RustyClamApp {
                 match result {
                     Ok(()) => {
                         self.remove_detection(&path, &signature);
+                        self.refresh_history();
                         self.push_event(EventKind::Quarantined { name: file_name }, cx);
                         self.push_toast(s.quarantined_toast, ToastKind::Success, cx);
                     }
@@ -1195,6 +1456,9 @@ impl RustyClamApp {
                 }
                 self.events.truncate(60);
                 self.refresh_quarantine();
+                if moved > 0 {
+                    self.refresh_history();
+                }
                 if moved > 0 && failed.is_empty() {
                     self.push_toast(s.quarantined_toast, ToastKind::Success, cx);
                 } else if let Some(error) = failed.first() {
@@ -1235,27 +1499,44 @@ impl RustyClamApp {
     }
 
     fn remove_detection(&mut self, path: &Path, signature: &str) {
-        let matches = |detection: &Detection| detection.path == path && detection.signature == signature;
+        let matches =
+            |detection: &Detection| detection.path == path && detection.signature == signature;
         match &mut self.scan {
             ScanRuntime::Running(run) => {
-                if let Some(index) = run.detections.iter().position(matches) {
-                    run.detections.remove(index);
-                }
+                run.detections.retain(|detection| !matches(detection));
             }
             ScanRuntime::Finished(report) => {
-                if let Some(index) = report.detections.iter().position(matches) {
-                    report.detections.remove(index);
-                }
+                remove_detection_from_reports(std::slice::from_mut(report), path, signature);
             }
             _ => {}
         }
+        remove_detection_from_reports(&mut self.history, path, signature);
     }
 
-    pub fn mutate_settings(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut AppSettings)) {
+    pub fn mutate_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut AppSettings),
+    ) {
         mutate(&mut self.settings);
-        if let Err(error) = self.settings_store.save(&self.settings) {
+        self.settings_touched = true;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let revision = self.settings_revision;
+        let snapshot = self.settings.clone();
+        let sent = self.settings_tx.as_ref().is_some_and(|tx| {
+            tx.try_send(SettingsSaveRequest {
+                revision,
+                settings: snapshot,
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.settings = self.settings_confirmed.clone();
             let s = self.strings();
-            let text = fmt(s.settings_save_failed, &[("error", &error.to_string())]);
+            let text = fmt(
+                s.settings_save_failed,
+                &[("error", "settings worker unavailable")],
+            );
             self.push_toast(text, ToastKind::Error, cx);
         }
         cx.notify();
@@ -1263,7 +1544,6 @@ impl RustyClamApp {
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.mutate_settings(cx, |settings| settings.language = language);
-        self.send_config(cx);
     }
 
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
@@ -1271,31 +1551,35 @@ impl RustyClamApp {
     }
 
     pub fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
-        self.mutate_settings(cx, |settings| settings.notifications = !settings.notifications);
+        self.mutate_settings(cx, |settings| {
+            settings.notifications = !settings.notifications
+        });
     }
 
     pub fn toggle_realtime(&mut self, cx: &mut Context<Self>) {
         self.mutate_settings(cx, |settings| {
             settings.realtime_protection = !settings.realtime_protection
         });
-        self.send_config(cx);
     }
 
     pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
         self.mutate_settings(cx, |settings| settings.autostart = !settings.autostart);
-        self.sync_autostart();
+    }
+
+    pub fn toggle_auto_update(&mut self, cx: &mut Context<Self>) {
+        self.mutate_settings(cx, |settings| settings.auto_update = !settings.auto_update);
     }
 
     pub fn toggle_archives(&mut self, cx: &mut Context<Self>) {
         self.mutate_settings(cx, |settings| {
             settings.scan.scan_archives = !settings.scan.scan_archives
         });
-        self.send_config(cx);
     }
 
     pub fn toggle_heuristic(&mut self, cx: &mut Context<Self>) {
-        self.mutate_settings(cx, |settings| settings.scan.heuristic = !settings.scan.heuristic);
-        self.send_config(cx);
+        self.mutate_settings(cx, |settings| {
+            settings.scan.heuristic = !settings.scan.heuristic
+        });
     }
 
     pub fn toggle_symlinks(&mut self, cx: &mut Context<Self>) {
@@ -1320,25 +1604,22 @@ impl RustyClamApp {
             let next = (index as i32 + direction).clamp(0, PRESETS.len() as i32 - 1) as usize;
             settings.scan.max_file_size_mb = PRESETS[next];
         });
-        self.send_config(cx);
     }
 
     pub fn adjust_scan_threads(&mut self, direction: i32, cx: &mut Context<Self>) {
-        let max = rustyclam_core::max_threads() as i32;
+        let max = max_threads() as i32;
         self.mutate_settings(cx, |settings| {
             let next = (settings.scan_threads as i32 + direction).clamp(1, max);
             settings.scan_threads = next as u32;
         });
-        self.send_config(cx);
     }
 
     pub fn adjust_realtime_threads(&mut self, direction: i32, cx: &mut Context<Self>) {
-        let max = rustyclam_core::max_threads() as i32;
+        let max = max_threads() as i32;
         self.mutate_settings(cx, |settings| {
             let next = (settings.realtime_threads as i32 + direction).clamp(1, max);
             settings.realtime_threads = next as u32;
         });
-        self.send_config(cx);
     }
 
     pub fn remove_exclude(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1349,13 +1630,7 @@ impl RustyClamApp {
 
     pub fn reset_database_path(&mut self, cx: &mut Context<Self>) {
         if self.settings.database_path.is_some() {
-            self.settings.database_path = None;
-            if let Err(error) = self.settings_store.save(&self.settings) {
-                let s = self.strings();
-                let text = fmt(s.settings_save_failed, &[("error", &error.to_string())]);
-                self.push_toast(text, ToastKind::Error, cx);
-            }
-            self.send_config(cx);
+            self.mutate_settings(cx, |settings| settings.database_path = None);
         }
         cx.notify();
     }
@@ -1377,11 +1652,42 @@ impl RustyClamApp {
             PickerPurpose::ExcludeFolder => home_dir(),
             PickerPurpose::DatabaseFolder => {
                 let current = self.database_path();
-                if current.is_dir() { current } else { home_dir() }
+                if current.is_dir() {
+                    current
+                } else {
+                    home_dir()
+                }
             }
         };
-        self.picker = Some(PickerState::open(purpose, start));
+        self.picker = Some(PickerState::pending(purpose, start));
+        self.start_picker_load(cx);
         cx.notify();
+    }
+
+    fn start_picker_load(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let load = picker.begin_reload();
+        let load_dir = load.dir.clone();
+        let (tx, rx) = unbounded::<Result<Vec<PickerEntry>, String>>();
+        std::thread::spawn(move || {
+            let result = load_entries(load.purpose, &load.dir);
+            let _ = tx.try_send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(picker) = &mut app.picker
+                        && picker.current_dir == load_dir
+                    {
+                        picker.apply_reload(load.id, result);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
@@ -1391,21 +1697,35 @@ impl RustyClamApp {
 
     pub fn picker_navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if let Some(picker) = &mut self.picker {
-            picker.navigate(dir);
+            picker.current_dir = dir;
+            picker.selected_file = None;
+            self.start_picker_load(cx);
             cx.notify();
         }
     }
 
     pub fn picker_go_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(picker) = &mut self.picker {
-            picker.go_up();
+        let parent = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.current_dir.parent().map(Path::to_path_buf));
+        if let Some(parent) = parent
+            && let Some(picker) = &mut self.picker
+        {
+            picker.current_dir = parent;
+            picker.selected_file = None;
+            self.start_picker_load(cx);
             cx.notify();
         }
     }
 
     pub fn picker_go_home(&mut self, cx: &mut Context<Self>) {
-        if let Some(picker) = &mut self.picker {
-            picker.go_home();
+        if self.picker.is_some() {
+            if let Some(picker) = &mut self.picker {
+                picker.current_dir = home_dir();
+                picker.selected_file = None;
+            }
+            self.start_picker_load(cx);
             cx.notify();
         }
     }
@@ -1430,7 +1750,9 @@ impl RustyClamApp {
             PickerPurpose::ScanFolder | PickerPurpose::ScanFile => {
                 if path.is_dir() || path.is_file() {
                     if !self.custom_paths.contains(&path) {
-                        self.custom_paths.push(path);
+                        let is_dir = path.is_dir();
+                        self.custom_paths.push(path.clone());
+                        self.custom_path_dirs.push((path, is_dir));
                     }
                     self.scan_scope = ScanScope::Custom;
                 }
@@ -1444,20 +1766,14 @@ impl RustyClamApp {
                 });
             }
             PickerPurpose::DatabaseFolder => {
-                self.settings.database_path = Some(path);
-                if let Err(error) = self.settings_store.save(&self.settings) {
-                    let s = self.strings();
-                    let text = fmt(s.settings_save_failed, &[("error", &error.to_string())]);
-                    self.push_toast(text, ToastKind::Error, cx);
-                }
-                self.send_config(cx);
+                self.mutate_settings(cx, |settings| settings.database_path = Some(path));
             }
         }
         cx.notify();
     }
 
     pub fn quick_scan_paths(&self) -> Vec<PathBuf> {
-        quick_scan_targets()
+        self.quick_scan_targets.clone()
     }
 }
 
@@ -1467,13 +1783,390 @@ pub fn event_kind_from_report(report: &ScanReport) -> EventKind {
         ScanStatus::ThreatsFound => EventKind::ScanThreats {
             count: report.detections.len(),
         },
+        ScanStatus::CompletedWithErrors => EventKind::ScanCompletedWithErrors,
         ScanStatus::Cancelled => EventKind::ScanCancelled,
         ScanStatus::Failed => EventKind::ScanFailed,
     }
 }
 
+fn next_backoff(current: Duration) -> Duration {
+    std::cmp::min(current * 2, MAX_RECONNECT_BACKOFF)
+}
+
+fn stream_error_text(error: &io::Error) -> String {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        String::from("daemon response timed out")
+    } else {
+        error.to_string()
+    }
+}
+
+fn apply_loaded_settings(
+    settings: &mut AppSettings,
+    confirmed: &mut AppSettings,
+    touched: bool,
+    loaded_before: bool,
+    has_confirmed_save: bool,
+    incoming: AppSettings,
+) -> bool {
+    if !touched {
+        *settings = incoming.clone();
+        *confirmed = incoming;
+        true
+    } else {
+        if !loaded_before && !has_confirmed_save {
+            *confirmed = incoming;
+        }
+        false
+    }
+}
+
+fn remove_detection_from_reports(reports: &mut [ScanReport], path: &Path, signature: &str) {
+    for report in reports {
+        let before = report.detections.len();
+        report
+            .detections
+            .retain(|detection| !(detection.path == path && detection.signature == signature));
+        if report.detections.len() != before
+            && report.status == ScanStatus::ThreatsFound
+            && report.detections.is_empty()
+        {
+            report.status = ScanStatus::Clean;
+        }
+    }
+}
+
+fn request_parse<T>(
+    socket: &Path,
+    request: &Request,
+    parse: fn(ServerMessage) -> Result<T, String>,
+) -> Result<T, String> {
+    daemon_client::request_once(socket, request)
+        .map_err(|error| error.to_string())
+        .and_then(parse)
+}
+
+fn request_ack(socket: &Path, request: &Request) -> Result<(), String> {
+    request_parse(socket, request, parse_ack_response)
+}
+
+fn response_kind(response: &ServerMessage) -> &'static str {
+    match response {
+        ServerMessage::Engine { .. } => "engine",
+        ServerMessage::Status { .. } => "status",
+        ServerMessage::Scan { .. } => "scan",
+        ServerMessage::UpdateProgress { .. } => "update_progress",
+        ServerMessage::UpdateFinished { .. } => "update_finished",
+        ServerMessage::Realtime { .. } => "realtime",
+        ServerMessage::Settings { .. } => "settings",
+        ServerMessage::QuarantineList { .. } => "quarantine_list",
+        ServerMessage::QuarantineAdded { .. } => "quarantine_added",
+        ServerMessage::QuarantineRestored { .. } => "quarantine_restored",
+        ServerMessage::History { .. } => "history",
+        ServerMessage::Reports { .. } => "reports",
+        ServerMessage::Verdict { .. } => "verdict",
+        ServerMessage::Ack => "ack",
+        ServerMessage::Error { .. } => "error",
+    }
+}
+
+fn unexpected_response(response: &ServerMessage) -> String {
+    format!("unexpected daemon response: {}", response_kind(response))
+}
+
+fn parse_ack_response(response: ServerMessage) -> Result<(), String> {
+    match response {
+        ServerMessage::Ack => Ok(()),
+        ServerMessage::Error { message } => Err(message),
+        other => Err(unexpected_response(&other)),
+    }
+}
+
+fn parse_quarantine_added_response(response: ServerMessage) -> Result<(), String> {
+    match response {
+        ServerMessage::QuarantineAdded { .. } => Ok(()),
+        ServerMessage::Error { message } => Err(message),
+        other => Err(unexpected_response(&other)),
+    }
+}
+
+fn parse_quarantine_restored_response(response: ServerMessage) -> Result<PathBuf, String> {
+    match response {
+        ServerMessage::QuarantineRestored { path } => Ok(path),
+        ServerMessage::Error { message } => Err(message),
+        other => Err(unexpected_response(&other)),
+    }
+}
+
+fn quarantine_add(socket: &Path, path: &Path, signature: &str) -> Result<(), String> {
+    request_parse(
+        socket,
+        &Request::QuarantineAdd {
+            path: path.to_path_buf(),
+            signature: signature.to_string(),
+        },
+        parse_quarantine_added_response,
+    )
+}
+
+fn quarantine_restore(socket: &Path, id: &str) -> Result<PathBuf, String> {
+    request_parse(
+        socket,
+        &Request::QuarantineRestore { id: id.to_string() },
+        parse_quarantine_restored_response,
+    )
+}
+
+fn quarantine_delete(socket: &Path, id: &str) -> Result<(), String> {
+    request_ack(socket, &Request::QuarantineDelete { id: id.to_string() })
+}
+
 impl Render for RustyClamApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::views::render_root(self, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn temp_root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rustyclam-app-{}-{}-{}",
+            name,
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    }
+
+    fn report_with(status: ScanStatus) -> ScanReport {
+        ScanReport {
+            id: String::from("scan-test"),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            duration_ms: 10,
+            targets: vec![PathBuf::from("/tmp")],
+            files_scanned: 5,
+            bytes_scanned: 100,
+            detections: Vec::new(),
+            errors: if status == ScanStatus::CompletedWithErrors {
+                2
+            } else {
+                0
+            },
+            status,
+            engine_version: String::from("1.0"),
+            database_version: String::from("1"),
+            signatures: 1,
+        }
+    }
+
+    #[test]
+    fn event_kind_maps_all_scan_statuses() {
+        assert!(matches!(
+            event_kind_from_report(&report_with(ScanStatus::Clean)),
+            EventKind::ScanClean
+        ));
+        assert!(matches!(
+            event_kind_from_report(&report_with(ScanStatus::ThreatsFound)),
+            EventKind::ScanThreats { count: 0 }
+        ));
+        assert!(matches!(
+            event_kind_from_report(&report_with(ScanStatus::CompletedWithErrors)),
+            EventKind::ScanCompletedWithErrors
+        ));
+        assert!(matches!(
+            event_kind_from_report(&report_with(ScanStatus::Cancelled)),
+            EventKind::ScanCancelled
+        ));
+        assert!(matches!(
+            event_kind_from_report(&report_with(ScanStatus::Failed)),
+            EventKind::ScanFailed
+        ));
+    }
+
+    #[test]
+    fn ui_lock_is_exclusive_and_uses_private_permissions() {
+        let root = temp_root("lock");
+        let paths = AppPaths::with_root(root.clone());
+        let first = acquire_ui_lock(&paths).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.ui_lock_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let second = acquire_ui_lock(&paths).unwrap_err();
+        assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        let third = acquire_ui_lock(&paths).unwrap();
+        drop(third);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn database_staleness_checks_age_not_auto_update() {
+        let mut system = SystemStatus {
+            database_age_secs: Some(STALE_DATABASE_AGE_SECS),
+            auto_update: true,
+            ..SystemStatus::default()
+        };
+        assert!(!database_is_stale(&system));
+        system.database_age_secs = Some(STALE_DATABASE_AGE_SECS + 1);
+        assert!(database_is_stale(&system));
+        system.auto_update = false;
+        assert!(database_is_stale(&system));
+        system.database_age_secs = Some(STALE_DATABASE_AGE_SECS);
+        assert!(!database_is_stale(&system));
+        system.database_age_secs = None;
+        assert!(!database_is_stale(&system));
+        system.auto_update = false;
+        assert!(!database_is_stale(&system));
+    }
+
+    #[test]
+    fn strict_response_parsers_reject_unexpected_messages() {
+        assert_eq!(parse_ack_response(ServerMessage::Ack), Ok(()));
+        assert_eq!(
+            parse_ack_response(ServerMessage::Error {
+                message: String::from("nope")
+            }),
+            Err(String::from("nope"))
+        );
+        assert!(
+            parse_ack_response(ServerMessage::History {
+                reports: Vec::new()
+            })
+            .is_err()
+        );
+
+        assert_eq!(
+            parse_quarantine_added_response(ServerMessage::QuarantineAdded {
+                entry: QuarantineEntry {
+                    id: String::from("id"),
+                    original_path: PathBuf::from("/tmp/x"),
+                    file_name: String::from("x"),
+                    signature: String::from("Sig"),
+                    quarantined_at: Utc::now(),
+                    size_bytes: 1,
+                    sha256: String::from("hash"),
+                    original_mode: None,
+                    original_mtime: None,
+                }
+            }),
+            Ok(())
+        );
+        assert!(parse_quarantine_added_response(ServerMessage::Ack).is_err());
+
+        let restored = parse_quarantine_restored_response(ServerMessage::QuarantineRestored {
+            path: PathBuf::from("/tmp/restored"),
+        });
+        assert_eq!(restored, Ok(PathBuf::from("/tmp/restored")));
+        assert!(parse_quarantine_restored_response(ServerMessage::Ack).is_err());
+        assert_eq!(
+            parse_quarantine_restored_response(ServerMessage::Error {
+                message: String::from("missing")
+            }),
+            Err(String::from("missing"))
+        );
+    }
+
+    #[test]
+    fn remove_detection_updates_history_and_verdict_status() {
+        let path = PathBuf::from("/tmp/bad.bin");
+        let other = PathBuf::from("/tmp/other.bin");
+        let mut report = report_with(ScanStatus::ThreatsFound);
+        report.detections = vec![
+            Detection {
+                path: path.clone(),
+                signature: String::from("Sig.A"),
+            },
+            Detection {
+                path: other.clone(),
+                signature: String::from("Sig.B"),
+            },
+        ];
+        let mut reports = vec![report.clone()];
+        remove_detection_from_reports(&mut reports, &path, "Sig.A");
+        assert_eq!(reports[0].detections.len(), 1);
+        assert_eq!(reports[0].detections[0].path, other);
+        assert_eq!(reports[0].status, ScanStatus::ThreatsFound);
+
+        remove_detection_from_reports(&mut reports, &other, "Sig.B");
+        assert!(reports[0].detections.is_empty());
+        assert_eq!(reports[0].status, ScanStatus::Clean);
+
+        remove_detection_from_reports(&mut reports, &other, "Sig.Missing");
+        assert_eq!(report.detections.len(), 2);
+    }
+
+    #[test]
+    fn loaded_settings_do_not_override_user_changes() {
+        let mut settings = AppSettings {
+            scan_threads: 7,
+            ..AppSettings::default()
+        };
+        let mut confirmed = AppSettings::default();
+        let incoming = AppSettings {
+            scan_threads: 2,
+            ..AppSettings::default()
+        };
+
+        let applied = apply_loaded_settings(
+            &mut settings,
+            &mut confirmed,
+            true,
+            false,
+            false,
+            incoming.clone(),
+        );
+        assert!(!applied);
+        assert_eq!(settings.scan_threads, 7);
+        assert_eq!(confirmed.scan_threads, 2);
+
+        let saved = AppSettings {
+            scan_threads: 5,
+            ..AppSettings::default()
+        };
+        confirmed = saved.clone();
+        let mut later = incoming.clone();
+        later.scan_threads = 9;
+        let applied = apply_loaded_settings(&mut settings, &mut confirmed, true, true, true, later);
+        assert!(!applied);
+        assert_eq!(settings.scan_threads, 7);
+        assert_eq!(confirmed.scan_threads, 5);
+
+        let mut untouched = AppSettings::default();
+        let mut untouched_confirmed = AppSettings::default();
+        let applied = apply_loaded_settings(
+            &mut untouched,
+            &mut untouched_confirmed,
+            false,
+            false,
+            false,
+            incoming.clone(),
+        );
+        assert!(applied);
+        assert_eq!(untouched.scan_threads, 2);
+        assert_eq!(untouched_confirmed.scan_threads, 2);
+    }
+
+    #[test]
+    fn stream_timeout_errors_are_formatted() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "raw timeout");
+        assert_eq!(stream_error_text(&timed_out), "daemon response timed out");
+        let would_block = io::Error::new(io::ErrorKind::WouldBlock, "raw block");
+        assert_eq!(stream_error_text(&would_block), "daemon response timed out");
+        let reset = io::Error::new(io::ErrorKind::ConnectionReset, "reset");
+        assert_eq!(stream_error_text(&reset), "reset");
     }
 }

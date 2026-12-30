@@ -1,4 +1,4 @@
-use crate::app::{EngineState, RustyClamApp, ScanRuntime, UpdateState};
+use crate::app::{EngineState, RustyClamApp, ScanRuntime, UpdateState, database_is_stale};
 use crate::format::format_count;
 use crate::gauge::{RingSpec, ring_gauge};
 use crate::i18n::{Strings, format as fmt};
@@ -7,7 +7,7 @@ use crate::theme::*;
 use crate::views::{Layout, event_presentation, event_time};
 use crate::widgets::*;
 use gpui::{ClickEvent, Context, Div, FontWeight, Rgba, div, prelude::*, px};
-use rustyclam_core::ScanStatus;
+use rustyclam_protocol::types::{ScanStatus, UpdateStage};
 
 struct Verdict {
     title: &'static str,
@@ -20,30 +20,45 @@ struct Verdict {
 fn update_progress_text(app: &RustyClamApp, s: &Strings) -> String {
     match &app.update {
         UpdateState::Running(running) => match running.stage {
-            rustyclam_core::UpdateStage::Checking => s.update_stage_checking.to_string(),
-            rustyclam_core::UpdateStage::Downloading => {
+            UpdateStage::Checking => s.update_stage_checking.to_string(),
+            UpdateStage::Downloading => {
                 fmt(s.update_stage_downloading, &[("name", &running.message)])
             }
-            rustyclam_core::UpdateStage::Loading => s.update_stage_loading.to_string(),
-            rustyclam_core::UpdateStage::Done => s.updating_button.to_string(),
+            UpdateStage::Loading => s.update_stage_loading.to_string(),
+            UpdateStage::Done => s.update_stage_done.to_string(),
         },
         UpdateState::Idle => String::new(),
     }
 }
 
 fn verdict(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Verdict {
+    if app.is_cancelling() {
+        return Verdict {
+            title: s.stopping_scan,
+            subtitle: s.scan_stopping_hint.to_string(),
+            icon: Icon::Refresh,
+            color: theme.warning,
+            center: String::from("…"),
+        };
+    }
     if app.is_scanning() {
         let (subtitle, center) = match &app.scan {
             ScanRuntime::Running(run) => {
                 let percent = if run.total > 0 {
-                    format!("{}%", (run.done as f32 / run.total as f32 * 100.0).round() as i64)
+                    format!(
+                        "{}%",
+                        (run.done as f32 / run.total as f32 * 100.0).round() as i64
+                    )
                 } else {
                     String::from("0%")
                 };
                 (
                     fmt(
                         s.scan_progress_counts,
-                        &[("done", &run.done.to_string()), ("total", &run.total.to_string())],
+                        &[
+                            ("done", &run.done.to_string()),
+                            ("total", &run.total.to_string()),
+                        ],
                     ),
                     percent,
                 )
@@ -109,7 +124,23 @@ fn verdict(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Verdict {
                     ),
                     icon: Icon::Alert,
                     color: theme.danger,
-                    center: fmt(s.ring_threats, &[("n", &report.detections.len().to_string())]),
+                    center: fmt(
+                        s.ring_threats,
+                        &[("n", &report.detections.len().to_string())],
+                    ),
+                },
+                ScanStatus::CompletedWithErrors => Verdict {
+                    title: s.overview_status_completed_with_errors,
+                    subtitle: fmt(
+                        s.scan_done_completed_with_errors,
+                        &[
+                            ("files", &report.files_scanned.to_string()),
+                            ("errors", &report.errors.to_string()),
+                        ],
+                    ),
+                    icon: Icon::Alert,
+                    color: theme.warning,
+                    center: s.ring_completed_with_errors.to_string(),
                 },
                 ScanStatus::Cancelled => Verdict {
                     title: s.overview_status_cancelled,
@@ -123,7 +154,7 @@ fn verdict(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Verdict {
                 },
                 ScanStatus::Failed => Verdict {
                     title: s.overview_status_failed,
-                    subtitle: s.overview_subtitle_never.to_string(),
+                    subtitle: s.overview_subtitle_failed.to_string(),
                     icon: Icon::Alert,
                     color: theme.danger,
                     center: s.ring_not_ready.to_string(),
@@ -177,8 +208,14 @@ fn render_legend(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Div {
                 ScanStatus::Clean => (theme.accent, s.ring_clean.to_string()),
                 ScanStatus::ThreatsFound => (
                     theme.danger,
-                    fmt(s.ring_threats, &[("n", &report.detections.len().to_string())]),
+                    fmt(
+                        s.ring_threats,
+                        &[("n", &report.detections.len().to_string())],
+                    ),
                 ),
+                ScanStatus::CompletedWithErrors => {
+                    (theme.warning, s.ring_completed_with_errors.to_string())
+                }
                 ScanStatus::Cancelled => (theme.warning, s.ring_cancelled.to_string()),
                 ScanStatus::Failed => (theme.danger, s.event_failed.to_string()),
             },
@@ -206,8 +243,18 @@ fn render_legend(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Div {
         .pt(px(6.))
         .child(legend_row(s.ring_engine, engine_value, engine_color, theme))
         .child(legend_row(s.ring_last_scan, last_value, last_color, theme))
-        .child(legend_row(s.ring_quarantine, quarantine_value, quarantine_color, theme))
-        .child(legend_row(s.section_realtime, realtime_value, realtime_color, theme))
+        .child(legend_row(
+            s.ring_quarantine,
+            quarantine_value,
+            quarantine_color,
+            theme,
+        ))
+        .child(legend_row(
+            s.section_realtime,
+            realtime_value,
+            realtime_color,
+            theme,
+        ))
 }
 
 fn render_journal(app: &RustyClamApp, s: &Strings, theme: &Theme, layout: Layout) -> Div {
@@ -219,21 +266,23 @@ fn render_journal(app: &RustyClamApp, s: &Strings, theme: &Theme, layout: Layout
         .child(section_label(s.events_title, theme));
     if app.events.is_empty() {
         section = section.child(
-            panel(theme)
-                .px(px(20.))
-                .py(px(24.))
-                .child(
-                    div()
-                        .max_w(px(520.))
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(theme.text_muted)
-                        .line_height(px(19.))
-                        .child(s.events_empty),
-                ),
+            panel(theme).px(px(20.)).py(px(24.)).child(
+                div()
+                    .max_w(px(520.))
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(theme.text_muted)
+                    .line_height(px(19.))
+                    .child(s.events_empty),
+            ),
         );
         return section;
     }
-    let visible: Vec<_> = app.events.iter().take(if compact { 5 } else { 7 }).cloned().collect();
+    let visible: Vec<_> = app
+        .events
+        .iter()
+        .take(if compact { 5 } else { 7 })
+        .cloned()
+        .collect();
     let total = visible.len();
     let mut rows = div().flex().flex_col();
     for (index, item) in visible.iter().enumerate() {
@@ -343,7 +392,7 @@ pub fn render_overview(
                 color: match report.status {
                     ScanStatus::Clean => theme.accent,
                     ScanStatus::ThreatsFound | ScanStatus::Failed => theme.danger,
-                    ScanStatus::Cancelled => theme.warning,
+                    ScanStatus::CompletedWithErrors | ScanStatus::Cancelled => theme.warning,
                 },
                 track: theme.track,
                 width: 6.0,
@@ -362,7 +411,10 @@ pub fn render_overview(
         width: 5.0,
     };
 
-    let center_icon = if app.is_scanning() || app.is_updating() || matches!(app.engine, EngineState::Loading { .. }) {
+    let center_icon = if app.is_scanning()
+        || app.is_updating()
+        || matches!(app.engine, EngineState::Loading { .. })
+    {
         spinning(
             "overview-spinner",
             Icon::Refresh,
@@ -370,7 +422,12 @@ pub fn render_overview(
             scan_state.color,
         )
     } else {
-        icon(scan_state.icon, if compact { 28.0 } else { 34.0 }, scan_state.color).into_any_element()
+        icon(
+            scan_state.icon,
+            if compact { 28.0 } else { 34.0 },
+            scan_state.color,
+        )
+        .into_any_element()
     };
     let center = div()
         .flex()
@@ -387,42 +444,41 @@ pub fn render_overview(
                 .child(scan_state.center.clone()),
         );
 
-    let gauge = ring_gauge(
-        side,
-        [engine_ring, last_ring, quarantine_ring],
-        center,
-    );
+    let gauge = ring_gauge(side, [engine_ring, last_ring, quarantine_ring], center);
 
     let mut actions = div().flex().items_center().gap(px(10.)).pt(px(6.));
     if app.is_scanning() {
+        let cancelling = app.is_cancelling();
         actions = actions.child(
             button(
                 app,
                 cx,
                 "overview-scan",
-                s.stop_scan,
+                if cancelling {
+                    s.stopping_scan
+                } else {
+                    s.stop_scan
+                },
                 Some(Icon::Stop),
                 theme,
                 ButtonKind::Secondary,
                 ControlSize::Normal,
-                true,
+                !cancelling,
             )
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.cancel_scan(cx))),
         );
     } else if app.is_updating() {
-        actions = actions.child(
-            button(
-                app,
-                cx,
-                "overview-scan",
-                s.updating_button,
-                Some(Icon::Refresh),
-                theme,
-                ButtonKind::Primary,
-                ControlSize::Normal,
-                false,
-            ),
-        );
+        actions = actions.child(button(
+            app,
+            cx,
+            "overview-scan",
+            s.updating_button,
+            Some(Icon::Refresh),
+            theme,
+            ButtonKind::Primary,
+            ControlSize::Normal,
+            false,
+        ));
     } else if app.engine_ready() {
         actions = actions.child(
             button(
@@ -487,6 +543,24 @@ pub fn render_overview(
                 .child(s.quick_scan_hint),
         )
         .child(render_legend(app, s, theme));
+    let (helper_text, helper_color) = if app.system.helper_active {
+        (s.helper_active_label, theme.accent)
+    } else {
+        (s.helper_inactive_label, theme.text_faint)
+    };
+    text_column = text_column.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(dot(helper_color, 7.))
+            .child(
+                div()
+                    .text_size(px(TEXT_TINY))
+                    .text_color(theme.text_muted)
+                    .child(helper_text),
+            ),
+    );
     if matches!(app.engine, EngineState::Loading { .. }) {
         text_column = text_column.child(
             div()
@@ -502,24 +576,44 @@ pub fn render_overview(
     let hero = div()
         .flex()
         .items_center()
-        .gap(px(if wide { 48. } else if compact { 18. } else { 32. }))
+        .gap(px(if wide {
+            48.
+        } else if compact {
+            18.
+        } else {
+            32.
+        }))
         .flex_col()
         .when(wide, |this| this.flex_row())
         .child(gauge)
         .child(text_column);
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(26.))
-        .child(
-            div()
-                .text_size(px(TEXT_TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .line_height(px(30.))
-                .text_color(theme.text)
-                .child(s.overview_title),
-        )
-        .child(hero)
+    let mut page = div().flex().flex_col().gap(px(26.)).child(
+        div()
+            .text_size(px(TEXT_TITLE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(px(30.))
+            .text_color(theme.text)
+            .child(s.overview_title),
+    );
+    if app.engine_ready() && database_is_stale(&app.system) {
+        page = page.child(
+            panel(theme)
+                .border_color(theme.warning)
+                .px(px(16.))
+                .py(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(icon(Icon::Alert, 18.0, theme.warning))
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.warning)
+                        .child(s.database_stale_warning),
+                ),
+        );
+    }
+    page.child(hero)
         .child(render_journal(app, s, theme, layout))
 }
