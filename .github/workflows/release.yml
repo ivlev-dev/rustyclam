@@ -219,8 +219,8 @@ jobs:
             Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
           if (-not $include) { throw "clamav.h not found" }
           $clamav = $include.Directory.Parent.FullName
-          "CLAMAV_LIB_DIR=$clamav" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "CLAMAV_INCLUDE_DIR=$(Join-Path $clamav 'include')" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $env:CLAMAV_LIB_DIR = $clamav
+          $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav 'include'
           cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
       - name: Stage and build MSI
         shell: pwsh
@@ -334,6 +334,7 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           WORK="$(mktemp -d)"
           trap 'rm -rf "$WORK"' EXIT
+          chmod 0755 "$WORK"
           mkdir -p "$WORK/assets" "$WORK/src" "$WORK/bin"
 
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
