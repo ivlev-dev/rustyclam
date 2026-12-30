@@ -14,7 +14,9 @@ sha256sums=('SKIP')
 
 build() {
   cd "$pkgname-$pkgver"
-  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=bfd"
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native"
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
   cargo build --release --locked -p rustyclam-app -p rustyclam-daemon -p rustyclam-helper
 }
 

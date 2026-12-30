@@ -329,6 +329,14 @@ fn freshclam_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(directory) = current_exe_dir() {
         candidates.push(directory.join("freshclam"));
+        candidates.push(directory.join("lib").join("rustyclam").join("freshclam"));
+        candidates.push(
+            directory
+                .join("..")
+                .join("lib")
+                .join("rustyclam")
+                .join("freshclam"),
+        );
     }
     candidates.extend(FRESHCLAM_CANDIDATES.iter().map(PathBuf::from));
     find_freshclam(&candidates)
@@ -491,6 +499,14 @@ mod ffi {
         }
         if let Some(directory) = current_exe_dir() {
             candidates.push(directory.join("certs"));
+            candidates.push(directory.join("lib").join("rustyclam").join("certs"));
+            candidates.push(
+                directory
+                    .join("..")
+                    .join("lib")
+                    .join("rustyclam")
+                    .join("certs"),
+            );
         }
         #[cfg(target_os = "linux")]
         {

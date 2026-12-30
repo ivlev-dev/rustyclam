@@ -4420,6 +4420,7 @@ name = "rustyclam-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "cc",
  "chrono",
  "gpui",
  "gpui_platform",

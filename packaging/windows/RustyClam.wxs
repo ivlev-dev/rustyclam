@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RustyClam"
+           Manufacturer="ivlev.dev"
+           Version="$(var.Version)"
+           UpgradeCode="1FC8B569-5B26-43C4-8633-59FD5241343E"
+           Language="1033"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  Schedule="afterInstallValidate"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+<?ifdef IconPath?>
+    <Icon Id="RustyClamIcon.exe" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="RustyClamIcon.exe" />
+<?endif?>
+    <Feature Id="ProductFeature" Title="RustyClam" Level="1">
+      <ComponentGroupRef Id="Files" />
+      <ComponentRef Id="RustyClamExeComponent" />
+      <ComponentRef Id="InstallFolderCleanup" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RustyClam" />
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="Files" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.staging)\**">
+        <Exclude Files="!(bindpath.staging)\rustyclam.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <Component Id="RustyClamExeComponent" Directory="INSTALLFOLDER" Guid="3075CE2C-AD05-489D-8036-1A5A08EDBB2F">
+      <File Id="RustyClamExe" Source="!(bindpath.staging)\rustyclam.exe" KeyPath="yes">
+<?ifdef IconPath?>
+        <Shortcut Id="RustyClamStartMenuShortcut"
+                  Name="RustyClam"
+                  Description="RustyClam"
+                  Directory="ProgramMenuFolder"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="RustyClamIcon.exe"
+                  IconIndex="0" />
+<?else?>
+        <Shortcut Id="RustyClamStartMenuShortcut"
+                  Name="RustyClam"
+                  Description="RustyClam"
+                  Directory="ProgramMenuFolder"
+                  WorkingDirectory="INSTALLFOLDER" />
+<?endif?>
+      </File>
+    </Component>
+  </Fragment>
+
+  <Fragment>
+    <Component Id="InstallFolderCleanup" Directory="INSTALLFOLDER" Guid="EA7A1D8A-E7B8-4931-AAC2-C7ED4EAE92F2">
+      <RemoveFolder Id="RemoveCertsDirectory"
+                    Directory="INSTALLFOLDER"
+                    Subdirectory="certs"
+                    On="uninstall" />
+      <RemoveFolder Id="RemoveConfExamplesDirectory"
+                    Directory="INSTALLFOLDER"
+                    Subdirectory="conf_examples"
+                    On="uninstall" />
+      <RemoveFolder Id="RemoveInstallDirectory"
+                    Directory="INSTALLFOLDER"
+                    On="uninstall" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\RustyClam"
+                     Name="InstallFolderCleanup"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>

@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -11,236 +17,380 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100.0"
+  CLAMAV_VERSION: "1.5.5"
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --title "RustyClam ${GITHUB_REF_NAME#v}" --generate-notes
+          VERSION="${RELEASE_TAG#v}"
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --title "RustyClam ${VERSION}" --generate-notes
 
-  linux-artifacts:
-    needs: create-release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libclamav-dev \
-            libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
-            clang cmake
-      - name: Build
-        run: cargo build --release --locked --workspace
-      - name: Package
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          DIR="rustyclam-${VERSION}-linux-x86_64"
-          mkdir -p "dist/${DIR}"
-          cp target/release/rustyclam target/release/rustyclamd target/release/rustyclam-helper "dist/${DIR}/"
-          cp packaging/rustyclam.desktop assets/icons/rustyclam.svg "dist/${DIR}/"
-          cp packaging/rustyclamd.service packaging/rustyclam-helper.service packaging/rustyclam-helper.json.example "dist/${DIR}/"
-          cp README.md LICENSE "dist/${DIR}/"
-          cp crates/protocol/LICENSE "dist/${DIR}/LICENSE-PROTOCOL"
-          cp crates/app/LICENSE-APACHE "dist/${DIR}/LICENSE-APP"
-          cp crates/app/assets/fonts/OFL.txt "dist/${DIR}/OFL.txt"
-          tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
-          (cd dist && sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
-
-  macos-artifacts:
+  build-linux:
     needs: create-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-15]
+        include:
+          - { os: ubuntu-22.04, arch: x86_64, variant: v1 }
+          - { os: ubuntu-22.04, arch: x86_64, variant: v2 }
+          - { os: ubuntu-22.04, arch: x86_64, variant: v3 }
+          - { os: ubuntu-22.04, arch: x86_64, variant: v4 }
+          - { os: ubuntu-22.04-arm, arch: aarch64, variant: arm64 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Cache ClamAV macOS SDK
-        id: clamav-cache
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils curl ca-certificates \
+            libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
+            clang cmake
+      - name: Cache ClamAV SDK
         uses: actions/cache@v4
         with:
           path: ~/clamav-sdk
-          key: clamav-macos-1.5.5
-      - name: Download ClamAV macOS SDK
-        if: steps.clamav-cache.outputs.cache-hit != 'true'
+          key: clamav-linux-${{ env.CLAMAV_VERSION }}-${{ matrix.arch }}
+      - name: Prepare ClamAV SDK
+        run: packaging/common/prepare-clamav-linux.sh "${{ matrix.arch }}" "$HOME/clamav-sdk"
+      - name: Build RustyClam staging
         run: |
-          mkdir -p "$HOME/clamav-sdk"
-          curl -L --fail -o "$HOME/clamav-sdk/clamav.pkg" \
-            https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.macos.universal.pkg
-          xar -xf "$HOME/clamav-sdk/clamav.pkg" -C "$HOME/clamav-sdk"
-          gzip -dc "$HOME/clamav-sdk/clamav-1.5.5.macos.universal-libraries.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
-          gzip -dc "$HOME/clamav-sdk/clamav-1.5.5.macos.universal-programs.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
-          rm -f "$HOME/clamav-sdk/clamav.pkg"
-      - name: Configure ClamAV paths
+          VERSION="${RELEASE_TAG#v}"
+          packaging/common/build-linux-staging.sh \
+            "${{ matrix.variant }}" "${{ matrix.arch }}" staging "$VERSION" "$HOME/clamav-sdk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-staging-${{ matrix.arch }}-${{ matrix.variant }}
+          path: staging
+          if-no-files-found: error
+
+  package-linux:
+    needs: [create-release, build-linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v1 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v2 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v3 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v4 }
+          - { os: ubuntu-24.04-arm, arch: arm64, staging_arch: aarch64, variant: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-staging-${{ matrix.staging_arch }}-${{ matrix.variant }}
+          path: staging
+      - name: Install packaging tools
         run: |
-          echo "CLAMAV_LIB_DIR=$HOME/clamav-sdk/usr/local/clamav/lib" >> "$GITHUB_ENV"
-          echo "CLAMAV_INCLUDE_DIR=$HOME/clamav-sdk/usr/local/clamav/include" >> "$GITHUB_ENV"
-      - name: Build
-        env:
-          RUSTFLAGS: "-C link-arg=-Wl,-rpath,@executable_path/lib"
-        run: cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
-      - name: Package
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev rpm libarchive-tools zstd squashfs-tools \
+            librsvg2-bin file curl ca-certificates
+      - name: Build Linux packages
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          ARCH="$(uname -m)"
-          DIR="rustyclam-${VERSION}-macos-${ARCH}"
-          mkdir -p "dist/${DIR}/lib"
-          cp target/release/rustyclam target/release/rustyclamd "dist/${DIR}/"
-          cp -a "$CLAMAV_LIB_DIR"/*.dylib "dist/${DIR}/lib/"
-          cp "$HOME/clamav-sdk/usr/local/clamav/bin/freshclam" "dist/${DIR}/"
-          cp -R "$HOME/clamav-sdk/usr/local/clamav/etc/certs" "dist/${DIR}/certs"
-          cp packaging/rustyclam.desktop assets/icons/rustyclam.svg "dist/${DIR}/"
-          cp README.md LICENSE "dist/${DIR}/"
-          cp crates/protocol/LICENSE "dist/${DIR}/LICENSE-PROTOCOL"
-          cp crates/app/LICENSE-APACHE "dist/${DIR}/LICENSE-APP"
-          cp crates/app/assets/fonts/OFL.txt "dist/${DIR}/OFL.txt"
-          tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
-          (cd dist && shasum -a 256 "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ARCH="${{ matrix.arch }}"
+          VARIANT="${{ matrix.variant }}"
+          mkdir -p dist
+
+          packaging/deb/build-deb.sh staging dist "$VERSION" "$ARCH" "$VARIANT" 1ubuntu1
+          packaging/deb/build-deb.sh staging dist "$VERSION" "$ARCH" "$VARIANT" 1debian1
+          packaging/rpm/build-rpm.sh staging dist "$VERSION" "$ARCH" "$VARIANT" fedora
+          packaging/rpm/build-rpm.sh staging dist "$VERSION" "$ARCH" "$VARIANT" opensuse
+          packaging/arch/build-arch-pkg.sh staging dist "$VERSION" "$ARCH" "$VARIANT" 1
+          packaging/appimage/build-appimage.sh staging dist "$VERSION" "$ARCH" "$VARIANT"
+
+          TAR_DIR="${VERSION}-linux-${ARCH}_${VARIANT}"
+          mkdir -p "dist-tar/rustyclam-${TAR_DIR}"
+          cp -a staging/. "dist-tar/rustyclam-${TAR_DIR}/"
+          tar -czf "dist/rustyclam-${TAR_DIR}.tar.gz" -C dist-tar "rustyclam-${TAR_DIR}"
+
+          (cd dist && sha256sum * > "SHA256SUMS-linux-${ARCH}_${VARIANT}.txt")
+          ls -lh dist
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 --clobber
+        run: |
+          gh release upload "$RELEASE_TAG" dist/* --clobber
 
-  windows-artifacts:
-    needs: create-release
-    runs-on: windows-latest
+  package-flatpak-snap:
+    needs: [create-release, build-linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v1 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v2 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v3 }
+          - { os: ubuntu-24.04, arch: amd64, staging_arch: x86_64, variant: v4 }
+          - { os: ubuntu-24.04-arm, arch: arm64, staging_arch: aarch64, variant: arm64 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-staging-${{ matrix.staging_arch }}-${{ matrix.variant }}
+          path: staging
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flatpak flatpak-builder squashfs-tools curl ca-certificates
+      - name: Build Flatpak and Snap
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ARCH="${{ matrix.arch }}"
+          VARIANT="${{ matrix.variant }}"
+          mkdir -p dist
+          packaging/flatpak/build-flatpak.sh staging dist "$VERSION" "$ARCH" "$VARIANT"
+          packaging/snap/pack-snap.sh staging dist "$VERSION" "$ARCH" "$VARIANT"
+          (cd dist && sha256sum * > "SHA256SUMS-flatpak-snap-${ARCH}_${VARIANT}.txt")
+          ls -lh dist
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+
+  windows-msi:
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: amd64, clamav_arch: x64 }
+          - { os: windows-11-arm, arch: arm64, clamav_arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Cache ClamAV Windows SDK
-        id: clamav-cache
         uses: actions/cache@v4
         with:
-          path: C:\clamav\clamav-1.5.5.win.x64
-          key: clamav-win-1.5.5-x64
+          path: C:\clamav-${{ matrix.clamav_arch }}
+          key: clamav-win-${{ env.CLAMAV_VERSION }}-${{ matrix.clamav_arch }}
       - name: Download ClamAV Windows SDK
-        if: steps.clamav-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path C:\clamav | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip" -OutFile C:\clamav\clamav.zip
-          Expand-Archive -Path C:\clamav\clamav.zip -DestinationPath C:\clamav -Force
+          $dest = "C:\clamav-${{ matrix.clamav_arch }}"
+          $header = Get-ChildItem $dest -Recurse -Filter clamav.h -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
+          if (-not $header) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            $zip = "C:\clamav-${{ matrix.clamav_arch }}.zip"
+            Invoke-WebRequest -Uri "https://github.com/Cisco-Talos/clamav/releases/download/clamav-${{ env.CLAMAV_VERSION }}/clamav-${{ env.CLAMAV_VERSION }}.win.${{ matrix.clamav_arch }}.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            Remove-Item $zip -Force
+          }
       - name: Build
         shell: pwsh
         run: |
-          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
-          $env:CLAMAV_LIB_DIR = $clamav
-          $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav "include"
+          $dest = "C:\clamav-${{ matrix.clamav_arch }}"
+          $include = Get-ChildItem $dest -Recurse -Filter clamav.h |
+            Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
+          if (-not $include) { throw "clamav.h not found" }
+          $clamav = $include.Directory.Parent.FullName
+          "CLAMAV_LIB_DIR=$clamav" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CLAMAV_INCLUDE_DIR=$(Join-Path $clamav 'include')" | Out-File -FilePath $env:GITHUB_ENV -Append
           cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
-      - name: Package
+      - name: Stage and build MSI
         shell: pwsh
-        run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
-          $dir = "rustyclam-$version-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "dist\$dir" | Out-Null
-          Copy-Item target\release\rustyclam.exe "dist\$dir\"
-          Copy-Item target\release\rustyclamd.exe "dist\$dir\"
-          Copy-Item "$clamav\*.dll" "dist\$dir\"
-          Copy-Item "$clamav\freshclam.exe" "dist\$dir\"
-          Copy-Item "$clamav\certs" "dist\$dir\certs" -Recurse
-          Copy-Item "$clamav\conf_examples" "dist\$dir\conf_examples" -Recurse
-          Copy-Item README.md, LICENSE "dist\$dir\"
-          Copy-Item crates\protocol\LICENSE "dist\$dir\LICENSE-PROTOCOL"
-          Copy-Item crates\app\LICENSE-APACHE "dist\$dir\LICENSE-APP"
-          Copy-Item crates\app\assets\fonts\OFL.txt "dist\$dir\OFL.txt"
-          Compress-Archive -Path "dist\$dir" -DestinationPath "dist\$dir.zip" -Force
-          $hash = (Get-FileHash "dist\$dir.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $dir.zip" | Out-File "dist\$dir.zip.sha256" -Encoding ascii
-      - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
         run: |
-          Get-ChildItem dist\*.zip, dist\*.sha256 | ForEach-Object {
-            gh release upload "${{ github.ref_name }}" $_.FullName --clobber
+          $version = "$env:RELEASE_TAG".TrimStart("v")
+          $dest = "C:\clamav-${{ matrix.clamav_arch }}"
+          $include = Get-ChildItem $dest -Recurse -Filter clamav.h |
+            Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
+          $clamav = $include.Directory.Parent.FullName
+          $staging = "staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item target\release\rustyclam.exe "$staging\"
+          Copy-Item target\release\rustyclamd.exe "$staging\"
+          Copy-Item "$clamav\*.dll" "$staging\"
+          Copy-Item "$clamav\freshclam.exe" "$staging\"
+          Copy-Item "$clamav\certs" "$staging\certs" -Recurse
+          Copy-Item "$clamav\conf_examples" "$staging\conf_examples" -Recurse
+          Copy-Item README.md, LICENSE "$staging\"
+          Copy-Item crates\protocol\LICENSE "$staging\LICENSE-PROTOCOL"
+          Copy-Item crates\app\LICENSE-APACHE "$staging\LICENSE-APP"
+          Copy-Item crates\app\assets\fonts\OFL.txt "$staging\OFL.txt"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-msi.ps1 `
+            -StagingDir $staging -OutputDir dist -Version $version -Arch "${{ matrix.arch }}"
+          Get-ChildItem dist\*.msi | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File "$($_.FullName).sha256" -Encoding ascii
+          }
+          Get-ChildItem dist\* | ForEach-Object {
+            gh release upload "$env:RELEASE_TAG" $_.FullName --clobber
           }
 
-  arch-package:
+  macos-dmg:
     needs: create-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Cache ClamAV macOS SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/clamav-sdk
+          key: clamav-macos-${{ env.CLAMAV_VERSION }}
+      - name: Download ClamAV macOS SDK
+        run: |
+          if [ ! -d "$HOME/clamav-sdk/usr/local/clamav/lib" ]; then
+            mkdir -p "$HOME/clamav-sdk"
+            curl -L --fail -o "$HOME/clamav-sdk/clamav.pkg" \
+              "https://github.com/Cisco-Talos/clamav/releases/download/clamav-${CLAMAV_VERSION}/clamav-${CLAMAV_VERSION}.macos.universal.pkg"
+            xar -xf "$HOME/clamav-sdk/clamav.pkg" -C "$HOME/clamav-sdk"
+            gzip -dc "$HOME/clamav-sdk/clamav-${CLAMAV_VERSION}.macos.universal-libraries.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
+            gzip -dc "$HOME/clamav-sdk/clamav-${CLAMAV_VERSION}.macos.universal-programs.pkg/Payload" | (cd "$HOME/clamav-sdk" && cpio -id)
+            rm -f "$HOME/clamav-sdk/clamav.pkg"
+          fi
+      - name: Build
+        run: |
+          export CLAMAV_LIB_DIR="$HOME/clamav-sdk/usr/local/clamav/lib"
+          export CLAMAV_INCLUDE_DIR="$HOME/clamav-sdk/usr/local/clamav/include"
+          export RUSTFLAGS="-C link-arg=-Wl,-rpath,@executable_path/lib/rustyclam"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          cargo build --release --locked -p rustyclam-app -p rustyclam-daemon
+      - name: Stage and build DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ARCH="$(uname -m)"
+          mkdir -p staging/lib dist
+          install -m 0755 target/release/rustyclam staging/rustyclam
+          install -m 0755 target/release/rustyclamd staging/rustyclamd
+          cp -a "$HOME/clamav-sdk/usr/local/clamav/lib/"*.dylib staging/lib/
+          install -m 0755 "$HOME/clamav-sdk/usr/local/clamav/bin/freshclam" staging/freshclam
+          cp -R "$HOME/clamav-sdk/usr/local/clamav/etc/certs" staging/certs
+          cp README.md LICENSE staging/
+          cp crates/protocol/LICENSE staging/LICENSE-PROTOCOL
+          cp crates/app/LICENSE-APACHE staging/LICENSE-APP
+          cp crates/app/assets/fonts/OFL.txt staging/OFL.txt
+          OUT="$(packaging/macos/build-dmg.sh staging dist "$VERSION" "$ARCH")"
+          shasum -a 256 "$OUT" > "${OUT}.sha256"
+          gh release upload "$RELEASE_TAG" "$OUT" "${OUT}.sha256" --clobber
+
+  publish-aur:
+    needs: [create-release, package-linux]
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install tools
         run: |
-          pacman -Syu --noconfirm --needed \
-            git rust cargo pkgconf clang cmake gcc-libs vulkan-headers \
-            clamav wayland libxkbcommon fontconfig vulkan-icd-loader curl github-cli
-      - name: Build Arch package
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          REF="${GITHUB_REF_NAME}"
-          useradd -m builder
-          rm -rf /build && mkdir -p /build /out
-          cd /build
-          curl -L --fail -o "rustyclam-${VERSION}.tar.gz" \
-            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${REF}.tar.gz"
-          SUM="$(sha256sum "rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
-          cp "${GITHUB_WORKSPACE}/packaging/aur/PKGBUILD" PKGBUILD
-          sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^sha256sums=.*/sha256sums=('${SUM}')/" PKGBUILD
-          chown -R builder:builder /build
-          runuser -u builder -- bash -lc 'cd /build && makepkg -f --noconfirm'
-          runuser -u builder -- bash -lc 'cd /build && makepkg --printsrcinfo > .SRCINFO'
-          cp PKGBUILD .SRCINFO /out/
-          cp ./*.pkg.tar.zst /out/
-          (cd /out && sha256sum *.pkg.tar.zst > rustyclam-arch.sha256)
-          mkdir -p "${GITHUB_WORKSPACE}/aur-out"
-          cp /out/PKGBUILD /out/.SRCINFO /out/*.pkg.tar.zst "${GITHUB_WORKSPACE}/aur-out/"
-      - name: Upload Arch package to release
+          pacman -Syu --noconfirm --needed git openssh curl github-cli
+      - name: Publish AUR packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" /out/*.pkg.tar.zst /out/rustyclam-arch.sha256 --clobber
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aur-files
-          include-hidden-files: true
-          path: aur-out/*
-
-  publish-aur:
-    needs: arch-package
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: aur-files
-          path: aur-files
-      - name: Publish to AUR
-        env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          mkdir -p "$WORK/assets" "$WORK/src" "$WORK/bin"
+
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "rustyclam-${VERSION}-1-*.pkg.tar.zst" --dir "$WORK/assets"
+          for variant in v1 v2 v3 v4; do
+            test -f "$WORK/assets/rustyclam-${VERSION}-1-x86_64_${variant}.pkg.tar.zst"
+          done
+          test -f "$WORK/assets/rustyclam-${VERSION}-1-aarch64_arm64.pkg.tar.zst"
+
+          sha_v1="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v1.pkg.tar.zst" | awk '{print $1}')"
+          sha_v2="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v2.pkg.tar.zst" | awk '{print $1}')"
+          sha_v3="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v3.pkg.tar.zst" | awk '{print $1}')"
+          sha_v4="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-x86_64_v4.pkg.tar.zst" | awk '{print $1}')"
+          sha_arm="$(sha256sum "$WORK/assets/rustyclam-${VERSION}-1-aarch64_arm64.pkg.tar.zst" | awk '{print $1}')"
+
+          curl -L --fail -o "$WORK/rustyclam-${VERSION}.tar.gz" \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz"
+          sha_src="$(sha256sum "$WORK/rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
+
+          cp packaging/aur/PKGBUILD "$WORK/src/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^sha256sums=.*/sha256sums=('${sha_src}')/" "$WORK/src/PKGBUILD"
+
+          sed \
+            -e "s/@PKGVER@/${VERSION}/g" \
+            -e "s/@SHA_X86_64_V1@/${sha_v1}/g" \
+            -e "s/@SHA_X86_64_V2@/${sha_v2}/g" \
+            -e "s/@SHA_X86_64_V3@/${sha_v3}/g" \
+            -e "s/@SHA_X86_64_V4@/${sha_v4}/g" \
+            -e "s/@SHA_AARCH64_ARM64@/${sha_arm}/g" \
+            packaging/aur-bin/PKGBUILD.in > "$WORK/bin/PKGBUILD"
+
+          useradd -m builder
+          chown -R builder:builder "$WORK/src" "$WORK/bin"
+          runuser -u builder -- bash -lc "cd '$WORK/src' && makepkg --printsrcinfo -p PKGBUILD > .SRCINFO"
+          runuser -u builder -- bash -lc "cd '$WORK/bin' && makepkg --printsrcinfo -p PKGBUILD > .SRCINFO"
+
           mkdir -p ~/.ssh
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
-          git clone ssh://aur@aur.archlinux.org/rustyclam.git aur-repo
-          cp aur-files/PKGBUILD aur-files/.SRCINFO aur-repo/
-          cd aur-repo
-          git config user.name "ivlev.dev"
-          git config user.email "ai@itegroup.ru"
-          git add PKGBUILD .SRCINFO
-          if git diff --cached --quiet; then
-            echo "AUR package is up to date"
-          else
-            git commit -m "chore: обновить пакет до версии ${GITHUB_REF_NAME#v}"
-            git push origin HEAD:master
-          fi
+          git config --global user.name "ivlev.dev"
+          git config --global user.email "ai@itegroup.ru"
+          git config --global --add safe.directory '*'
+
+          publish_aur() {
+            local pkg="$1"
+            local src_dir="$2"
+            rm -rf "$WORK/repo-$pkg"
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$WORK/repo-$pkg"
+            cp "$src_dir/PKGBUILD" "$src_dir/.SRCINFO" "$WORK/repo-$pkg/"
+            (
+              cd "$WORK/repo-$pkg"
+              git add PKGBUILD .SRCINFO
+              if ! git diff --cached --quiet; then
+                git commit -m "chore: обновить пакет до версии ${VERSION}"
+                git push origin HEAD:master
+              fi
+            )
+          }
+
+          publish_aur rustyclam "$WORK/src"
+          publish_aur rustyclam-bin "$WORK/bin"
