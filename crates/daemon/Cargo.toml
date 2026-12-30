@@ -1,0 +1,28 @@
+[package]
+name = "rustyclam-daemon"
+description = "Фоновый демон RustyClam: движок ClamAV, фоновая защита, трей и автозапуск"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rustyclam_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustyclamd"
+path = "src/bin/rustyclamd.rs"
+
+[dependencies]
+rustyclam-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+async-channel = "2.5"
+notify = "9"
+libc = "0.2"
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+
+[dev-dependencies]
+rand.workspace = true
+chrono.workspace = true
