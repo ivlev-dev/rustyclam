@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libclamav-dev libfreshclam-dev \
+            pkg-config libclamav-dev \
             libwayland-dev libxkbcommon-dev libfontconfig1-dev libvulkan-dev \
             clang cmake
       - name: Build
@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-13, macos-14]
+        os: [macos-15-intel, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -87,7 +87,7 @@ jobs:
           cp crates/app/LICENSE-APACHE "dist/${DIR}/LICENSE-APP"
           cp crates/app/assets/fonts/OFL.txt "dist/${DIR}/OFL.txt"
           tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
-          (cd dist && sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
+          (cd dist && shasum -a 256 "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256")
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,7 +159,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git rust cargo pkgconf clang cmake vulkan-headers \
+            git rust cargo pkgconf clang cmake gcc-libs vulkan-headers \
             clamav wayland libxkbcommon fontconfig vulkan-icd-loader curl github-cli
       - name: Build Arch package
         run: |
