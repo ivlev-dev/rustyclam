@@ -85,6 +85,68 @@ fn toggle_row(
     )
 }
 
+fn thread_control(
+    app: &RustyClamApp,
+    cx: &mut Context<RustyClamApp>,
+    id_prefix: &'static str,
+    value: u32,
+    max: u32,
+    theme: &Theme,
+    on_change: fn(&mut RustyClamApp, i32, &mut Context<RustyClamApp>),
+) -> Div {
+    let dec_id = gpui::SharedString::from(format!("{id_prefix}-dec"));
+    let inc_id = gpui::SharedString::from(format!("{id_prefix}-inc"));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            icon_button(
+                app,
+                cx,
+                dec_id,
+                Icon::Minus,
+                theme,
+                ButtonKind::Secondary,
+                ControlSize::Small,
+                value > 1,
+            )
+            .when(value > 1, |this| {
+                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    on_change(app, -1, cx)
+                }))
+            }),
+        )
+        .child(
+            div()
+                .w(px(48.))
+                .flex()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(TEXT_BODY))
+                .text_color(theme.text)
+                .child(value.to_string()),
+        )
+        .child(
+            icon_button(
+                app,
+                cx,
+                inc_id,
+                Icon::Plus,
+                theme,
+                ButtonKind::Secondary,
+                ControlSize::Small,
+                value < max,
+            )
+            .when(value < max, |this| {
+                this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    on_change(app, 1, cx)
+                }))
+            }),
+        )
+}
+
 fn engine_line(app: &RustyClamApp, theme: &Theme, s: &Strings) -> Div {
     let loading = matches!(app.engine, EngineState::Loading { .. });
     let (color, text) = match &app.engine {
@@ -314,6 +376,21 @@ pub fn render_settings(
             compact,
             size_control,
         ),
+        settings_row(
+            s.scan_threads_label,
+            Some(s.scan_threads_hint),
+            theme,
+            compact,
+            thread_control(
+                app,
+                cx,
+                "scan-threads",
+                app.settings.scan_threads,
+                rustyclam_core::max_threads(),
+                theme,
+                |app, delta, cx| app.adjust_scan_threads(delta, cx),
+            ),
+        ),
         settings_row(s.excludes_label, None, theme, compact, add_exclude),
     ];
 
@@ -394,6 +471,21 @@ pub fn render_settings(
                 compact,
                 cx,
                 |app, cx| app.toggle_autostart(cx),
+            ),
+            settings_row(
+                s.realtime_threads_label,
+                Some(s.realtime_threads_hint),
+                theme,
+                compact,
+                thread_control(
+                    app,
+                    cx,
+                    "realtime-threads",
+                    app.settings.realtime_threads,
+                    rustyclam_core::max_threads(),
+                    theme,
+                    |app, delta, cx| app.adjust_realtime_threads(delta, cx),
+                ),
             ),
         ],
     );

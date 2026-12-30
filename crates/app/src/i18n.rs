@@ -184,6 +184,10 @@ pub struct Strings {
     pub heuristic_hint: &'static str,
     pub symlinks_label: &'static str,
     pub symlinks_hint: &'static str,
+    pub scan_threads_label: &'static str,
+    pub scan_threads_hint: &'static str,
+    pub realtime_threads_label: &'static str,
+    pub realtime_threads_hint: &'static str,
     pub max_size_label: &'static str,
     pub max_size_hint: &'static str,
     pub excludes_label: &'static str,
@@ -398,6 +402,10 @@ static RU: Strings = Strings {
     heuristic_hint: "Искать подозрительные конструкции без известной сигнатуры.",
     symlinks_label: "Переходить по символическим ссылкам",
     symlinks_hint: "Может привести к повторному сканированию одних и тех же файлов.",
+    scan_threads_label: "Потоков сканирования",
+    scan_threads_hint: "Сколько файлов проверяется параллельно во время проверки. Потолок — число ядер (до 16).",
+    realtime_threads_label: "Потоков фоновой защиты",
+    realtime_threads_hint: "Сколько файлов проверяется параллельно при появлении новых файлов.",
     max_size_label: "Максимальный размер файла, МБ",
     max_size_hint: "Файлы больше указанного размера пропускаются.",
     excludes_label: "Исключённые пути",
@@ -612,6 +620,10 @@ static EN: Strings = Strings {
     heuristic_hint: "Look for suspicious patterns without a known signature.",
     symlinks_label: "Follow symbolic links",
     symlinks_hint: "May cause the same files to be scanned more than once.",
+    scan_threads_label: "Scan threads",
+    scan_threads_hint: "How many files are scanned in parallel during a scan. The limit is the number of CPU cores (up to 16).",
+    realtime_threads_label: "Real-time protection threads",
+    realtime_threads_hint: "How many files are scanned in parallel when new files appear.",
     max_size_label: "Maximum file size, MB",
     max_size_hint: "Files larger than this limit are skipped.",
     excludes_label: "Excluded paths",
@@ -864,6 +876,10 @@ mod tests {
             $m!($ru.heuristic_hint, $en.heuristic_hint);
             $m!($ru.symlinks_label, $en.symlinks_label);
             $m!($ru.symlinks_hint, $en.symlinks_hint);
+            $m!($ru.scan_threads_label, $en.scan_threads_label);
+            $m!($ru.scan_threads_hint, $en.scan_threads_hint);
+            $m!($ru.realtime_threads_label, $en.realtime_threads_label);
+            $m!($ru.realtime_threads_hint, $en.realtime_threads_hint);
             $m!($ru.max_size_label, $en.max_size_label);
             $m!($ru.max_size_hint, $en.max_size_hint);
             $m!($ru.excludes_label, $en.excludes_label);

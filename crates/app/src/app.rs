@@ -229,7 +229,6 @@ pub struct RustyClamApp {
     socket_path: PathBuf,
     daemon_program: PathBuf,
     current_scan_id: Option<String>,
-    config_token: u64,
     auto_scan_pending: bool,
     auto_scan_target: Option<PathBuf>,
     pending_quick_scan: bool,
@@ -280,7 +279,6 @@ impl RustyClamApp {
             socket_path,
             daemon_program,
             current_scan_id: None,
-            config_token: 0,
             auto_scan_pending: std::env::var("RUSTYCLAM_AUTO_SCAN").ok().as_deref() == Some("quick"),
             auto_scan_target: std::env::var_os("RUSTYCLAM_AUTO_TARGET").map(PathBuf::from),
             pending_quick_scan: false,
@@ -570,23 +568,6 @@ impl RustyClamApp {
                 let _ = daemon_client::send_request(&mut stream, &Request::SetConfig { config });
             }
         });
-        cx.notify();
-    }
-
-    fn schedule_config_push(&mut self, cx: &mut Context<Self>) {
-        self.config_token += 1;
-        let token = self.config_token;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(650))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.config_token == token {
-                    app.send_config(cx);
-                }
-            });
-        })
-        .detach();
         cx.notify();
     }
 
@@ -1339,7 +1320,25 @@ impl RustyClamApp {
             let next = (index as i32 + direction).clamp(0, PRESETS.len() as i32 - 1) as usize;
             settings.scan.max_file_size_mb = PRESETS[next];
         });
-        self.schedule_config_push(cx);
+        self.send_config(cx);
+    }
+
+    pub fn adjust_scan_threads(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let max = rustyclam_core::max_threads() as i32;
+        self.mutate_settings(cx, |settings| {
+            let next = (settings.scan_threads as i32 + direction).clamp(1, max);
+            settings.scan_threads = next as u32;
+        });
+        self.send_config(cx);
+    }
+
+    pub fn adjust_realtime_threads(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let max = rustyclam_core::max_threads() as i32;
+        self.mutate_settings(cx, |settings| {
+            let next = (settings.realtime_threads as i32 + direction).clamp(1, max);
+            settings.realtime_threads = next as u32;
+        });
+        self.send_config(cx);
     }
 
     pub fn remove_exclude(&mut self, path: PathBuf, cx: &mut Context<Self>) {
