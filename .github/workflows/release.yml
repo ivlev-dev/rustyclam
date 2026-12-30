@@ -314,8 +314,37 @@ jobs:
           shasum -a 256 "$OUT" > "${OUT}.sha256"
           gh release upload "$RELEASE_TAG" "$OUT" "${OUT}.sha256" --clobber
 
+  aur-source-check:
+    needs: create-release
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git curl rust cargo pkgconf clang cmake \
+            vulkan-headers clamav wayland libxkbcommon fontconfig vulkan-icd-loader gcc-libs
+      - name: Build AUR source package
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          WORK="$(mktemp -d)"
+          chmod 0755 "$WORK"
+          mkdir -p "$WORK/pkg"
+          cp packaging/aur/PKGBUILD "$WORK/pkg/PKGBUILD"
+          curl -L --fail -o "$WORK/rustyclam-${VERSION}.tar.gz" \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz"
+          SHA="$(sha256sum "$WORK/rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^sha256sums=.*/sha256sums=('${SHA}')/" "$WORK/pkg/PKGBUILD"
+          useradd -m builder
+          chown -R builder:builder "$WORK/pkg"
+          runuser -u builder -- bash -lc "cd '$WORK/pkg' && makepkg -f --noconfirm"
+          ls -lh "$WORK/pkg"/*.pkg.tar.zst
+
   publish-aur:
-    needs: [create-release, package-linux]
+    needs: [create-release, package-linux, aur-source-check]
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
