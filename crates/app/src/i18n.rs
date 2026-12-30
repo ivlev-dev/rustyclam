@@ -12,6 +12,8 @@ pub struct Strings {
     pub nav_settings: &'static str,
     pub database_label: &'static str,
     pub database_loading: &'static str,
+    pub database_compiling: &'static str,
+    pub engine_first_load_hint: &'static str,
     pub database_missing: &'static str,
     pub database_error: &'static str,
     pub database_ready: &'static str,
@@ -224,6 +226,8 @@ static RU: Strings = Strings {
     nav_settings: "Настройки",
     database_label: "Базы сигнатур",
     database_loading: "Загрузка баз…",
+    database_compiling: "Компиляция сигнатур…",
+    engine_first_load_hint: "Движок ClamAV загружается один раз при старте демона; следующие запуски окна не ждут базы.",
     database_missing: "Базы не найдены",
     database_error: "Ошибка движка",
     database_ready: "Базы загружены",
@@ -436,6 +440,8 @@ static EN: Strings = Strings {
     nav_settings: "Settings",
     database_label: "Signature databases",
     database_loading: "Loading databases…",
+    database_compiling: "Compiling signatures…",
+    engine_first_load_hint: "The ClamAV engine loads once when the daemon starts; later window launches do not wait for databases.",
     database_missing: "Databases not found",
     database_error: "Engine error",
     database_ready: "Databases loaded",
@@ -686,6 +692,8 @@ mod tests {
             $m!($ru.nav_settings, $en.nav_settings);
             $m!($ru.database_label, $en.database_label);
             $m!($ru.database_loading, $en.database_loading);
+            $m!($ru.database_compiling, $en.database_compiling);
+            $m!($ru.engine_first_load_hint, $en.engine_first_load_hint);
             $m!($ru.database_missing, $en.database_missing);
             $m!($ru.database_error, $en.database_error);
             $m!($ru.database_ready, $en.database_ready);

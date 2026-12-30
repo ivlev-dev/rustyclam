@@ -9,6 +9,7 @@ use gpui::{ClickEvent, Context, Div, FontWeight, SharedString, div, prelude::*, 
 use rustyclam_core::{Language, QuarantineEntry};
 
 fn entry_actions(
+    app: &RustyClamApp,
     entry: &QuarantineEntry,
     index: usize,
     theme: &Theme,
@@ -19,6 +20,8 @@ fn entry_actions(
     let for_restore = entry.clone();
     let for_delete = entry.clone();
     let restore = button(
+        app,
+        cx,
         SharedString::from(format!("q-restore-{index}")),
         s.action_restore,
         Some(Icon::Restore),
@@ -32,6 +35,8 @@ fn entry_actions(
     }));
     let delete = if show_delete_label {
         button(
+            app,
+            cx,
             SharedString::from(format!("q-delete-{index}")),
             s.action_delete,
             Some(Icon::Trash),
@@ -42,6 +47,8 @@ fn entry_actions(
         )
     } else {
         icon_button(
+            app,
+            cx,
             SharedString::from(format!("q-delete-{index}")),
             Icon::Trash,
             theme,
@@ -212,7 +219,7 @@ pub fn render_quarantine(
                     div()
                         .w(px(214.))
                         .flex_none()
-                        .child(entry_actions(entry, index, theme, s, false, cx)),
+                        .child(entry_actions(app, entry, index, theme, s, false, cx)),
                 );
             table = table.child(row);
         }
@@ -300,7 +307,7 @@ pub fn render_quarantine(
                         .flex()
                         .justify_end()
                         .pt(px(2.))
-                        .child(entry_actions(entry, index, theme, s, true, cx)),
+                        .child(entry_actions(app, entry, index, theme, s, true, cx)),
                 );
             cards = cards.child(card);
         }

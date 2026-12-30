@@ -75,6 +75,8 @@ pub fn render_history(
     let trailing = if count > 0 {
         Some(
             button(
+                app,
+                cx,
                 "history-clear",
                 s.clear_history,
                 Some(Icon::Trash),

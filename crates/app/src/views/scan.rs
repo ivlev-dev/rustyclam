@@ -94,6 +94,7 @@ fn progress_bar(fraction: f32, theme: &Theme) -> Div {
 }
 
 fn detection_row(
+    app: &RustyClamApp,
     index: usize,
     detection: &Detection,
     theme: &Theme,
@@ -158,6 +159,8 @@ fn detection_row(
         )
         .child(
             button(
+                app,
+                cx,
                 SharedString::from(format!("det-quarantine-{index}")),
                 s.quarantine_action,
                 None,
@@ -173,6 +176,7 @@ fn detection_row(
 }
 
 fn detections_block(
+    app: &RustyClamApp,
     detections: &[Detection],
     scan_id: &str,
     theme: &Theme,
@@ -191,6 +195,8 @@ fn detections_block(
             .when(detections.len() > 1, |this| {
                 this.child(
                     button(
+                        app,
+                        cx,
                         SharedString::from(format!("quarantine-all-{scan_id}")),
                         s.quarantine_all,
                         None,
@@ -210,7 +216,7 @@ fn detections_block(
     let mut rows = div().flex().flex_col();
     for (index, detection) in detections.iter().enumerate() {
         rows = rows.child(
-            detection_row(index, detection, theme, s, compact, cx).when(index + 1 < total, |this| {
+            detection_row(app, index, detection, theme, s, compact, cx).when(index + 1 < total, |this| {
                 this.border_b_1().border_color(theme.border)
             }),
         );
@@ -259,6 +265,7 @@ fn stats_row(
 }
 
 fn render_running(
+    app: &RustyClamApp,
     run: &ScanRunning,
     language: rustyclam_core::Language,
     theme: &Theme,
@@ -333,6 +340,7 @@ fn render_running(
     let mut page = div().flex().flex_col().gap(px(18.)).child(panel(theme).px(px(20.)).py(px(18.)).child(body));
     if !run.detections.is_empty() {
         page = page.child(detections_block(
+            app,
             &run.detections,
             "running",
             theme,
@@ -345,6 +353,7 @@ fn render_running(
 }
 
 fn render_finished(
+    app: &RustyClamApp,
     report: &ScanReport,
     language: rustyclam_core::Language,
     theme: &Theme,
@@ -416,6 +425,7 @@ fn render_finished(
         .child(panel(theme).px(px(20.)).py(px(18.)).child(body));
     if !report.detections.is_empty() {
         page = page.child(detections_block(
+            app,
             &report.detections,
             &report.id,
             theme,
@@ -550,6 +560,8 @@ pub fn render_scan(
                     } else {
                         row.child(
                             icon_button(
+                                app,
+                                cx,
                                 SharedString::from(format!("remove-target-{index}")),
                                 Icon::Close,
                                 theme,
@@ -584,6 +596,8 @@ pub fn render_scan(
     if scanning {
         actions = actions.child(
             button(
+                app,
+                cx,
                 "scan-stop",
                 s.stop_scan,
                 Some(Icon::Stop),
@@ -602,6 +616,8 @@ pub fn render_scan(
             }
             && !app.is_updating();
         let mut start = button(
+            app,
+            cx,
             "scan-start",
             s.start_scan,
             Some(Icon::Scan),
@@ -618,6 +634,8 @@ pub fn render_scan(
     if app.scan_scope == ScanScope::Custom {
         let can_add = !locked;
         let mut add_folder = button(
+            app,
+            cx,
             "scan-add-folder",
             s.add_folder,
             Some(Icon::FolderPlus),
@@ -632,6 +650,8 @@ pub fn render_scan(
             }));
         }
         let mut add_file = button(
+            app,
+            cx,
             "scan-add-file",
             s.add_file,
             Some(Icon::File),
@@ -720,8 +740,12 @@ pub fn render_scan(
                     ),
             ),
         ),
-        ScanRuntime::Running(run) => Some(render_running(run, language, theme, s, layout, cx)),
-        ScanRuntime::Finished(report) => Some(render_finished(report, language, theme, s, layout, cx)),
+        ScanRuntime::Running(run) => {
+            Some(render_running(app, run, language, theme, s, layout, cx))
+        }
+        ScanRuntime::Finished(report) => {
+            Some(render_finished(app, report, language, theme, s, layout, cx))
+        }
         ScanRuntime::Failed(message) => Some(
             panel(theme)
                 .px(px(20.))

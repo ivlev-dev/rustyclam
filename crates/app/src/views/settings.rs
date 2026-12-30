@@ -183,11 +183,12 @@ pub fn render_settings(
                 theme,
                 compact,
                 segmented(
+                    app,
+                    cx,
                     "settings-theme",
                     &theme_segments,
                     app.settings.theme,
                     theme,
-                    cx,
                     |app, value, _window, cx| app.set_theme(value, cx),
                 ),
             ),
@@ -197,11 +198,12 @@ pub fn render_settings(
                 theme,
                 compact,
                 segmented(
+                    app,
+                    cx,
                     "settings-language",
                     &language_segments,
                     app.settings.language,
                     theme,
-                    cx,
                     |app, value, _window, cx| app.set_language(value, cx),
                 ),
             ),
@@ -215,6 +217,8 @@ pub fn render_settings(
         .gap(px(8.))
         .child(
             icon_button(
+                app,
+                cx,
                 "size-decrease",
                 Icon::Minus,
                 theme,
@@ -241,6 +245,8 @@ pub fn render_settings(
         )
         .child(
             icon_button(
+                app,
+                cx,
                 "size-increase",
                 Icon::Plus,
                 theme,
@@ -256,6 +262,8 @@ pub fn render_settings(
         );
 
     let add_exclude = button(
+        app,
+        cx,
         "exclude-add",
         s.add_exclude,
         Some(Icon::FolderPlus),
@@ -344,6 +352,8 @@ pub fn render_settings(
                 )
                 .child(
                     icon_button(
+                        app,
+                        cx,
                         gpui::SharedString::from(format!("exclude-remove-{index}")),
                         Icon::Close,
                         theme,
@@ -406,6 +416,8 @@ pub fn render_settings(
     let db_path = app.database_path();
     let mut db_buttons = div().flex().items_center().gap(px(8.)).child(
         button(
+            app,
+            cx,
             "db-choose",
             s.db_path_choose,
             Some(Icon::Folder),
@@ -421,6 +433,8 @@ pub fn render_settings(
     if app.settings.database_path.is_some() {
         db_buttons = db_buttons.child(
             button(
+                app,
+                cx,
                 "db-reset",
                 s.db_path_reset,
                 None,

@@ -115,6 +115,16 @@ pub fn dark() -> &'static Theme {
     })
 }
 
+pub fn lerp_color(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
 pub fn resolve(mode: ThemeMode, window: Option<&Window>) -> &'static Theme {
     match mode {
         ThemeMode::Light => light(),

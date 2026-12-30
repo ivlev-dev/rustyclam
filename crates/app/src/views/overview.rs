@@ -397,6 +397,8 @@ pub fn render_overview(
     if app.is_scanning() {
         actions = actions.child(
             button(
+                app,
+                cx,
                 "overview-scan",
                 s.stop_scan,
                 Some(Icon::Stop),
@@ -410,6 +412,8 @@ pub fn render_overview(
     } else if app.is_updating() {
         actions = actions.child(
             button(
+                app,
+                cx,
                 "overview-scan",
                 s.updating_button,
                 Some(Icon::Refresh),
@@ -422,6 +426,8 @@ pub fn render_overview(
     } else if app.engine_ready() {
         actions = actions.child(
             button(
+                app,
+                cx,
                 "overview-scan",
                 s.scan_now,
                 Some(Icon::Scan),
@@ -434,6 +440,8 @@ pub fn render_overview(
         );
     } else {
         actions = actions.child(button(
+            app,
+            cx,
             "overview-scan",
             s.scan_now,
             Some(Icon::Scan),
@@ -444,7 +452,7 @@ pub fn render_overview(
         ));
     }
 
-    let text_column = div()
+    let mut text_column = div()
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -479,6 +487,17 @@ pub fn render_overview(
                 .child(s.quick_scan_hint),
         )
         .child(render_legend(app, s, theme));
+    if matches!(app.engine, EngineState::Loading { .. }) {
+        text_column = text_column.child(
+            div()
+                .pt(px(2.))
+                .max_w(px(520.))
+                .text_size(px(TEXT_TINY))
+                .text_color(theme.text_faint)
+                .line_height(px(16.))
+                .child(s.engine_first_load_hint),
+        );
+    }
 
     let hero = div()
         .flex()

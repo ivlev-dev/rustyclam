@@ -17,6 +17,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Div, FontWeight, IntoElement,
     Pixels, Rgba, SharedString, Stateful, Window, deferred, div, ease_out_quint, prelude::*, px,
 };
+use crate::widgets::hover_spring;
 use std::time::Duration as StdDuration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +117,7 @@ fn render_content(
         Screen::History => history::render_history(app, theme, s, layout, cx),
         Screen::Settings => settings::render_settings(app, theme, s, layout, cx),
     };
+    let screen_key = SharedString::from(format!("screen-{:?}", app.screen));
     div()
         .id("page-scroll")
         .size_full()
@@ -127,10 +129,20 @@ fn render_content(
                     .max_w(px(1080.))
                     .px(px(padding))
                     .py(px(vertical))
-                    .flex()
-                    .flex_col()
-                    .gap(px(24.))
-                    .child(page),
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(24.))
+                            .with_animation(
+                                screen_key,
+                                Animation::new(StdDuration::from_millis(240))
+                                    .with_easing(ease_out_quint()),
+                                move |element, t| element.opacity(t).mt(px((1.0 - t) * 10.0)),
+                            )
+                            .child(page),
+                    ),
             ),
         )
 }
@@ -142,14 +154,6 @@ fn nav_item(screen: Screen, s: &Strings) -> (&'static str, Icon) {
         Screen::Quarantine => (s.nav_quarantine, Icon::Quarantine),
         Screen::History => (s.nav_history, Icon::History),
         Screen::Settings => (s.nav_settings, Icon::Settings),
-    }
-}
-
-fn sidebar_hover(active: bool, theme: &Theme) -> Rgba {
-    if active {
-        theme.sidebar_active
-    } else {
-        gpui::rgba(0xFFFFFF0D)
     }
 }
 
@@ -213,13 +217,46 @@ fn render_sidebar(
     for screen in Screen::ALL {
         let active = app.screen == screen;
         let (label, icon_name) = nav_item(screen, s);
-        let icon_color = if active {
+        let id = SharedString::from(format!("nav-{screen:?}"));
+        let hovered = !active && app.is_hovered(&id);
+        let target = active || hovered;
+        let base_color = if active {
             theme.sidebar_accent
         } else {
             theme.sidebar_muted
         };
+        let text_base = if active {
+            theme.sidebar_text
+        } else {
+            theme.sidebar_muted
+        };
+        let id_hover = id.clone();
+        let theme_copy = *theme;
+        let background = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .rounded(px(9.))
+            .with_spring(
+                SharedString::from(format!("nav-bg-{screen:?}")),
+                hover_spring(target),
+                move |layer, phase| {
+                    let t = phase.0.clamp(0.0, 1.0);
+                    layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.sidebar_active, t))
+                },
+            );
+        let icon_element = icon(icon_name, 18.0, base_color).with_spring(
+            SharedString::from(format!("nav-icon-{screen:?}")),
+            hover_spring(hovered),
+            move |svg, phase| {
+                svg.text_color(lerp_color(base_color, theme_copy.sidebar_text, phase.0))
+            },
+        );
         let item = div()
-            .id(SharedString::from(format!("nav-{screen:?}")))
+            .id(id)
+            .relative()
             .flex()
             .items_center()
             .gap(px(11.))
@@ -228,16 +265,6 @@ fn render_sidebar(
             .rounded(px(9.))
             .justify_start()
             .when(!wide, |this| this.justify_center())
-            .bg(if active {
-                theme.sidebar_active
-            } else {
-                gpui::rgba(0x00000000)
-            })
-            .text_color(if active {
-                theme.sidebar_text
-            } else {
-                theme.sidebar_muted
-            })
             .text_size(px(TEXT_BODY))
             .font_weight(if active {
                 FontWeight::MEDIUM
@@ -245,14 +272,29 @@ fn render_sidebar(
                 FontWeight::NORMAL
             })
             .cursor_pointer()
-            .hover(move |style| {
-                style
-                    .bg(sidebar_hover(active, theme))
-                    .text_color(theme.sidebar_text)
-            })
+            .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
+                app.set_hovered(id_hover.clone(), *is_hovered, cx);
+            }))
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.set_screen(screen, cx)))
-            .child(icon(icon_name, 18.0, icon_color))
-            .when(wide, |this| this.child(label));
+            .child(background)
+            .child(icon_element)
+            .when(wide, |this| {
+                this.child(
+                    div()
+                        .with_spring(
+                            SharedString::from(format!("nav-fg-{screen:?}")),
+                            hover_spring(hovered),
+                            move |text, phase| {
+                                text.text_color(lerp_color(
+                                    text_base,
+                                    theme_copy.sidebar_text,
+                                    phase.0,
+                                ))
+                            },
+                        )
+                        .child(label),
+                )
+            });
         nav = nav.child(item);
     }
     sidebar = sidebar.child(nav).child(div().flex_1());
@@ -442,14 +484,42 @@ fn render_bottom_nav(
     for screen in Screen::ALL {
         let active = app.screen == screen;
         let (label, icon_name) = nav_item(screen, s);
+        let id = SharedString::from(format!("bottom-nav-{screen:?}"));
+        let hovered = !active && app.is_hovered(&id);
+        let target = active || hovered;
         let color = if active {
             theme.sidebar_accent
         } else {
             theme.sidebar_muted
         };
+        let id_hover = id.clone();
+        let theme_copy = *theme;
+        let background = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .rounded(px(9.))
+            .with_spring(
+                SharedString::from(format!("bottom-bg-{screen:?}")),
+                hover_spring(target),
+                move |layer, phase| {
+                    let t = phase.0.clamp(0.0, 1.0);
+                    layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.sidebar_active, t))
+                },
+            );
+        let icon_element = icon(icon_name, 20.0, color).with_spring(
+            SharedString::from(format!("bottom-icon-{screen:?}")),
+            hover_spring(hovered),
+            move |svg, phase| {
+                svg.text_color(lerp_color(color, theme_copy.sidebar_text, phase.0))
+            },
+        );
         bar = bar.child(
             div()
-                .id(SharedString::from(format!("bottom-nav-{screen:?}")))
+                .id(id)
+                .relative()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -458,11 +528,28 @@ fn render_bottom_nav(
                 .py(px(6.))
                 .rounded(px(9.))
                 .cursor_pointer()
-                .text_color(color)
-                .hover(move |style| style.bg(sidebar_hover(false, theme)).text_color(theme.sidebar_text))
+                .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
+                    app.set_hovered(id_hover.clone(), *is_hovered, cx);
+                }))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.set_screen(screen, cx)))
-                .child(icon(icon_name, 20.0, color))
-                .child(div().text_size(px(10.5)).child(label)),
+                .child(background)
+                .child(icon_element)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .with_spring(
+                            SharedString::from(format!("bottom-fg-{screen:?}")),
+                            hover_spring(hovered),
+                            move |text, phase| {
+                                text.text_color(lerp_color(
+                                    color,
+                                    theme_copy.sidebar_text,
+                                    phase.0,
+                                ))
+                            },
+                        )
+                        .child(label),
+                ),
         );
     }
     bar
@@ -476,7 +563,7 @@ fn render_overlay(
 ) -> Option<AnyElement> {
     if let Some(confirm) = app.confirm.clone() {
         return Some(
-            deferred(render_confirm(theme, s, &confirm, cx))
+            deferred(render_confirm(app, theme, s, &confirm, cx))
                 .priority(100)
                 .into_any_element(),
         );
@@ -492,6 +579,7 @@ fn render_overlay(
 }
 
 fn render_confirm(
+    app: &RustyClamApp,
     theme: &Theme,
     s: &Strings,
     confirm: &ConfirmDialog,
@@ -543,6 +631,8 @@ fn render_confirm(
                         .pt(px(10.))
                         .child(
                             button(
+                                app,
+                                cx,
                                 "confirm-cancel",
                                 s.cancel,
                                 None,
@@ -555,6 +645,8 @@ fn render_confirm(
                         )
                         .child(
                             button(
+                                app,
+                                cx,
                                 "confirm-ok",
                                 confirm.confirm_label.clone(),
                                 None,
@@ -610,6 +702,8 @@ fn render_picker_modal(
             )
             .child(
                 icon_button(
+                    app,
+                    cx,
                     "picker-close",
                     Icon::Close,
                     theme,
@@ -630,6 +724,8 @@ fn render_picker_modal(
         .pb(px(10.))
         .child(
             icon_button(
+                app,
+                cx,
                 "picker-up",
                 Icon::ArrowUp,
                 theme,
@@ -643,6 +739,8 @@ fn render_picker_modal(
         )
         .child(
             icon_button(
+                app,
+                cx,
                 "picker-home",
                 Icon::Home,
                 theme,
@@ -711,14 +809,34 @@ fn render_picker_modal(
             let is_dir = entry.is_dir;
             let path = entry.path.clone();
             let is_selected = !is_dir && selected.as_ref() == Some(&entry.path);
+            let row_id = SharedString::from(format!("picker-row-{index}"));
+            let hovered = app.is_hovered(&row_id);
+            let id_hover = row_id.clone();
             let row_icon = if is_dir {
                 icon(Icon::Folder, 17.0, theme.accent)
             } else {
                 icon(Icon::File, 17.0, theme.text_muted)
             };
             let size_text = entry_size_label(entry, language);
+            let theme_copy = *theme;
+            let background = div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .rounded(px(7.))
+                .with_spring(
+                    SharedString::from(format!("picker-bg-{index}")),
+                    hover_spring(hovered || is_selected),
+                    move |layer, phase| {
+                        let t = phase.0.clamp(0.0, 1.0);
+                        layer.bg(lerp_color(gpui::rgba(0x00000000), theme_copy.accent_soft, t))
+                    },
+                );
             let row = div()
-                .id(SharedString::from(format!("picker-row-{index}")))
+                .id(row_id)
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -726,10 +844,9 @@ fn render_picker_modal(
                 .px(px(10.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .when(is_selected, |this| this.bg(theme.accent_soft))
-                .when(!is_selected, |this| {
-                    this.hover(|style| style.bg(theme.accent_soft))
-                })
+                .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
+                    app.set_hovered(id_hover.clone(), *is_hovered, cx);
+                }))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     if is_dir {
                         app.picker_navigate(path.clone(), cx);
@@ -737,6 +854,7 @@ fn render_picker_modal(
                         app.picker_select(path.clone(), cx);
                     }
                 }))
+                .child(background)
                 .child(row_icon)
                 .child(
                     div()
@@ -767,6 +885,8 @@ fn render_picker_modal(
     card = card.child(list);
 
     let mut confirm_button = button(
+        app,
+        cx,
         "picker-confirm",
         confirm_label,
         None,
@@ -790,6 +910,8 @@ fn render_picker_modal(
             .border_color(theme.border)
             .child(
                 button(
+                    app,
+                    cx,
                     "picker-cancel",
                     s.cancel,
                     None,

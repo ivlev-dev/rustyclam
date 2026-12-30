@@ -5,7 +5,7 @@ use crate::theme::Theme;
 use crate::widgets::ToastKind;
 use async_channel::unbounded;
 use chrono::{DateTime, Utc};
-use gpui::{Context, Render, Window, prelude::*};
+use gpui::{Context, Render, SharedString, Window, prelude::*};
 use rustyclam_core::{
     AppPaths, AppSettings, DesktopNotifier, Detection, EngineInfo, HistoryStore, Language,
     Notifier, Quarantine, QuarantineEntry, ScanConfig, ScanEvent, ScanReport, ScanStatus,
@@ -16,7 +16,9 @@ use rustyclam_daemon::client as daemon_client;
 use rustyclam_daemon::protocol::{
     DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ServerMessage,
 };
-use std::io::BufReader;
+use std::io::{BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -200,6 +202,11 @@ enum DaemonInbound {
     Disconnected(String),
 }
 
+enum UiSignal {
+    Activate,
+    QuickScan,
+}
+
 pub struct RustyClamApp {
     pub(crate) settings_store: SettingsStore,
     pub(crate) settings: AppSettings,
@@ -218,12 +225,14 @@ pub struct RustyClamApp {
     pub(crate) next_toast_id: u64,
     pub(crate) confirm: Option<ConfirmDialog>,
     pub(crate) picker: Option<PickerState>,
+    pub(crate) hovered: Option<SharedString>,
     socket_path: PathBuf,
     daemon_program: PathBuf,
     current_scan_id: Option<String>,
     config_token: u64,
     auto_scan_pending: bool,
     auto_scan_target: Option<PathBuf>,
+    pending_quick_scan: bool,
 }
 
 impl RustyClamApp {
@@ -267,17 +276,86 @@ impl RustyClamApp {
             next_toast_id: 1,
             confirm: None,
             picker: None,
+            hovered: None,
             socket_path,
             daemon_program,
             current_scan_id: None,
             config_token: 0,
             auto_scan_pending: std::env::var("RUSTYCLAM_AUTO_SCAN").ok().as_deref() == Some("quick"),
             auto_scan_target: std::env::var_os("RUSTYCLAM_AUTO_TARGET").map(PathBuf::from),
+            pending_quick_scan: false,
         };
         app.sync_autostart();
         app.connect_to_daemon(cx);
         app.apply_debug_env(cx);
         app
+    }
+
+    pub fn start_single_instance(&mut self, window: &mut Window, cx: &mut Context<Self>, socket_path: PathBuf) {
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        let (tx, rx) = unbounded::<UiSignal>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buffer = [0u8; 64];
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                let command = String::from_utf8_lossy(&buffer[..count]);
+                let signal = if command.contains("scan-quick") {
+                    UiSignal::QuickScan
+                } else {
+                    UiSignal::Activate
+                };
+                if tx.try_send(signal).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(signal) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                    if matches!(signal, UiSignal::QuickScan) {
+                        if app.engine_ready() && !app.is_scanning() {
+                            app.start_quick_scan(cx);
+                        } else if !app.engine_ready() {
+                            app.pending_quick_scan = true;
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_hovered(&mut self, id: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        let changed = if hovered {
+            if self.hovered.as_ref() != Some(&id) {
+                self.hovered = Some(id);
+                true
+            } else {
+                false
+            }
+        } else if self.hovered.as_ref() == Some(&id) {
+            self.hovered = None;
+            true
+        } else {
+            false
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn is_hovered(&self, id: &str) -> bool {
+        self.hovered.as_deref() == Some(id)
     }
 
     fn sync_autostart(&self) {
@@ -366,6 +444,9 @@ impl RustyClamApp {
                         }
                         None => self.start_quick_scan(cx),
                     }
+                } else if ready && self.pending_quick_scan && !self.is_scanning() {
+                    self.pending_quick_scan = false;
+                    self.start_quick_scan(cx);
                 }
             }
             DaemonInbound::Message(ServerMessage::Realtime { event }) => {
@@ -453,7 +534,11 @@ impl RustyClamApp {
     pub fn loading_text(&self, s: &Strings) -> String {
         match &self.engine {
             EngineState::Loading { percent: Some(percent) } => {
-                format!("{} {percent}%", s.database_loading)
+                if *percent >= 85 {
+                    format!("{} {percent}%", s.database_compiling)
+                } else {
+                    format!("{} {percent}%", s.database_loading)
+                }
             }
             EngineState::Loading { percent: None } => s.database_loading.to_string(),
             _ => String::new(),
@@ -1224,12 +1309,12 @@ impl RustyClamApp {
         self.mutate_settings(cx, |settings| {
             settings.scan.scan_archives = !settings.scan.scan_archives
         });
-        self.schedule_config_push(cx);
+        self.send_config(cx);
     }
 
     pub fn toggle_heuristic(&mut self, cx: &mut Context<Self>) {
         self.mutate_settings(cx, |settings| settings.scan.heuristic = !settings.scan.heuristic);
-        self.schedule_config_push(cx);
+        self.send_config(cx);
     }
 
     pub fn toggle_symlinks(&mut self, cx: &mut Context<Self>) {
