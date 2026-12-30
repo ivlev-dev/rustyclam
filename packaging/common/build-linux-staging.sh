@@ -44,13 +44,23 @@ export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 
 RPATH_FLAG='-C link-arg=-Wl,-rpath,$ORIGIN/../lib/rustyclam'
-if [ -n "$CPU" ]; then
-  export RUSTFLAGS="-C target-cpu=${CPU} ${RPATH_FLAG}"
+if [ "$ARCH" = "x86_64" ]; then
+  TARGET="x86_64-unknown-linux-gnu"
+  TARGET_FLAGS_VAR="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 else
-  export RUSTFLAGS="${RPATH_FLAG}"
+  TARGET="aarch64-unknown-linux-gnu"
+  TARGET_FLAGS_VAR="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 fi
+if [ -n "$CPU" ]; then
+  TARGET_FLAGS="-C target-cpu=${CPU} ${RPATH_FLAG}"
+else
+  TARGET_FLAGS="${RPATH_FLAG}"
+fi
+unset RUSTFLAGS
+export "$TARGET_FLAGS_VAR=$TARGET_FLAGS"
 
-cargo build --release --locked -p rustyclam-app -p rustyclam-daemon -p rustyclam-helper
+cargo build --release --locked --target "$TARGET" -p rustyclam-app -p rustyclam-daemon -p rustyclam-helper
+BIN_DIR="target/${TARGET}/release"
 
 rm -rf "$STAGING"
 mkdir -p \
@@ -64,9 +74,9 @@ mkdir -p \
   "$STAGING/share/licenses/rustyclam" \
   "$STAGING/share/doc/rustyclam"
 
-install -m 0755 target/release/rustyclam "$STAGING/bin/rustyclam"
-install -m 0755 target/release/rustyclamd "$STAGING/bin/rustyclamd"
-install -m 0755 target/release/rustyclam-helper "$STAGING/bin/rustyclam-helper"
+install -m 0755 "$BIN_DIR/rustyclam" "$STAGING/bin/rustyclam"
+install -m 0755 "$BIN_DIR/rustyclamd" "$STAGING/bin/rustyclamd"
+install -m 0755 "$BIN_DIR/rustyclam-helper" "$STAGING/bin/rustyclam-helper"
 
 cp -a "$SDK/usr/local/lib/"*.so* "$STAGING/lib/rustyclam/"
 install -m 0755 "$SDK/usr/local/bin/freshclam" "$STAGING/lib/rustyclam/freshclam"
