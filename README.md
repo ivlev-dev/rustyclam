@@ -3,9 +3,10 @@
 Кроссплатформенный антивирус на движке ClamAV (`libclamav` / `libfreshclam` через FFI), с интерфейсом на Rust + GPUI, фоновым демоном `rustyclamd` и привилегированным помощником `rustyclam-helper` (fanotify on-access и системный скан, только Linux).
 
 Поддерживаемые платформы:
-- **Linux (Wayland)**: полная функциональность — UI, daemon, фоновый inotify-watcher, helper с fanotify on-access, системный плановый скан, трей `ksni`, systemd-юниты. Пакет в AUR: `rustyclam`.
-- **macOS**: UI (GPUI), daemon (Unix-сокет), сканирование/карантин/обновление баз ClamAV, фоновая защита inotify-аналога (`notify`). Helper/fanotify/systemd/трей недоступны.
-- **Windows**: UI (GPUI), daemon (loopback TCP + токен-рукопожатие вместо Unix-сокета), сканирование/карантин/обновление баз ClamAV, фоновая защита. Helper/fanotify/systemd/трей недоступны; ClamAV DLL и `freshclam.exe` кладутся рядом с бинарями в релизном архиве.
+- **Linux (Wayland)**: полная функциональность — UI, daemon, фоновый inotify-watcher, helper с fanotify on-access, системный плановый скан, трей `ksni`, systemd-юниты. Пакеты в AUR: `rustyclam` (сборка из исходников с `-C target-cpu=native`) и `rustyclam-bin` (готовый бинарник: определяет x86_64 v1/v2/v3/v4 или arm64 и скачивает соответствующий пакет из GitHub Releases).
+- **macOS**: UI (GPUI), daemon (Unix-сокет), сканирование/карантин/обновление баз ClamAV, фоновая защита inotify-аналога (`notify`); установочный образ `RustyClam-*.dmg` (`.app` с вложенными ClamAV dylib, `freshclam`, `certs`). Helper/fanotify/systemd/трей недоступны.
+- **Windows**: UI (GPUI), daemon (loopback TCP + токен-рукопожатие вместо Unix-сокета), сканирование/карантин/обновление баз ClamAV, фоновая защита; установщики MSI для amd64 и arm64 с вложенными DLL ClamAV, `freshclam.exe`, `certs`. Helper/fanotify/systemd/трей недоступны.
+- **Форматы релизов**: Arch `.pkg.tar.zst`, `.deb` (Ubuntu и Debian), `.rpm` (Fedora и openSUSE), AppImage, Flatpak, Snap — для amd64 (`x86_64_v1`…`v4`) и arm64; macOS DMG (`x86_64`, `arm64`); Windows MSI (`amd64`, `arm64`). Все сборки — с `lto = "thin"`, `codegen-units = 1`. В Flatpak/Snap/AppImage доступны UI + daemon + сканирование (без привилегированного helper/fanotify/systemd).
 
 ## Возможности
 
@@ -51,7 +52,7 @@
 ## Архитектура и лицензии
 
 ```
-crates/protocol  — MIT: DTO, JSON-lines протокол, пути, Unix-клиент (общий для всех)
+crates/protocol  — MIT: DTO, JSON-lines протокол, пути, кроссплатформенный IPC (Unix-сокет / Windows TCP+токен)
 crates/core      — GPL-2.0-only: FFI ClamAV (clamav-sys), сканер (1 и N потоков), потоковый карантин, история, настройки, обновление баз
 crates/clamav-sys — GPL-2.0-only: FFI-привязки libclamav/libfreshclam, проверка версии >= 1.0 в build.rs, layout-тесты fc_config
 crates/daemon    — GPL-2.0-only: rustyclamd — сокет, движок в памяти, фоновая защита, автообновление, трей, автозапуск, логирование
@@ -80,16 +81,22 @@ cargo build --release --workspace
 
 Бинари: `target/release/rustyclam` (UI, Apache-2.0), `target/release/rustyclamd` (демон), `target/release/rustyclam-helper` (привилегированный помощник, Linux; на macOS/Windows собирается заглушка).
 
-Готовые сборки публикуются в GitHub Releases (Linux tarball, Arch `.pkg.tar.zst`, macOS tarball, Windows zip) workflow `.github/workflows/release.yml`; на тег `v*` также обновляется AUR-пакет `rustyclam`.
+Готовые сборки публикуются в GitHub Releases workflow `.github/workflows/release.yml` на тег `v*`:
+- Linux: `x86_64_v1`…`v4` и `aarch64` (через официальные бинарники ClamAV 1.5.5, вложенные в `/usr/lib/rustyclam`; rpath `$ORIGIN/../lib/rustyclam`): `.tar.gz`, Arch `.pkg.tar.zst`, `.deb` (Ubuntu/Debian), `.rpm` (Fedora/openSUSE), AppImage, Flatpak, Snap;
+- macOS: `RustyClam-<ver>-macos-x86_64.dmg` и `...-macos-arm64.dmg`;
+- Windows: `RustyClam-<ver>-amd64.msi` и `...-arm64.msi`;
+- на тег `v*` также обновляются AUR-пакеты `rustyclam` (исходники, `-C target-cpu=native`) и `rustyclam-bin` (динамический выбор готового пакета по CPU/архитектуре, с проверкой SHA-256).
 
 ## Установка
 
 **Arch Linux (AUR):**
 ```bash
-yay -S rustyclam
-# или вручную из AUR:
+yay -S rustyclam        # сборка из исходников с target-cpu=native
+yay -S rustyclam-bin    # готовый пакет под ваш x86_64 v1-v4 / aarch64
+# или вручную:
 git clone https://aur.archlinux.org/rustyclam.git && cd rustyclam && makepkg -si
 ```
+`rustyclam-bin` при сборке определяет микроархитектуру CPU (`v1`…`v4`) или `aarch64`, скачивает соответствующий `rustyclam-<ver>-1-<arch>_<variant>.pkg.tar.zst` из GitHub Releases и проверяет SHA-256.
 После установки: `systemctl --user enable --now rustyclamd` (демон/фоновая защита), при необходимости `sudo systemctl enable --now rustyclam-helper` (fanotify on-access; конфиг `/etc/rustyclam/helper.json`, пример в `/usr/share/rustyclam/helper.json.example`).
 
 **Из исходников / локально:**

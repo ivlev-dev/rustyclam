@@ -199,13 +199,15 @@ jobs:
       - name: Download ClamAV Windows SDK
         shell: pwsh
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $dest = "C:\clamav-${{ matrix.clamav_arch }}"
           $header = Get-ChildItem $dest -Recurse -Filter clamav.h -ErrorAction SilentlyContinue |
             Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
           if (-not $header) {
             New-Item -ItemType Directory -Force -Path $dest | Out-Null
             $zip = "C:\clamav-${{ matrix.clamav_arch }}.zip"
-            Invoke-WebRequest -Uri "https://github.com/Cisco-Talos/clamav/releases/download/clamav-${{ env.CLAMAV_VERSION }}/clamav-${{ env.CLAMAV_VERSION }}.win.${{ matrix.clamav_arch }}.zip" -OutFile $zip
+            curl.exe -L --fail --retry 3 --retry-delay 2 -o $zip "https://github.com/Cisco-Talos/clamav/releases/download/clamav-${{ env.CLAMAV_VERSION }}/clamav-${{ env.CLAMAV_VERSION }}.win.${{ matrix.clamav_arch }}.zip"
+            if ($LASTEXITCODE -ne 0) { throw "failed to download ClamAV SDK" }
             Expand-Archive -Path $zip -DestinationPath $dest -Force
             Remove-Item $zip -Force
           }
