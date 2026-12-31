@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_WATCH_PATHS: [&str; 3] = ["/home", "/tmp", "/var/tmp"];
 pub const DEFAULT_EXCLUDE_PATHS: [&str; 9] = [
     "/proc",
@@ -63,6 +65,10 @@ pub enum ConfigError {
         path: PathBuf,
         message: String,
     },
+    Unsafe {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -77,6 +83,9 @@ impl fmt::Display for ConfigError {
             ConfigError::Invalid { path, message } => {
                 write!(f, "некорректный конфиг {}: {message}", path.display())
             }
+            ConfigError::Unsafe { path, message } => {
+                write!(f, "небезопасный конфиг {}: {message}", path.display())
+            }
         }
     }
 }
@@ -85,13 +94,9 @@ impl std::error::Error for ConfigError {}
 
 impl HelperConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_json(path, &text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                error,
-            }),
+        match read_config_text(path)? {
+            Some(text) => Self::from_json(path, &text),
+            None => Ok(Self::default()),
         }
     }
 
@@ -141,6 +146,126 @@ impl HelperConfig {
 
     pub fn max_scan_bytes(&self) -> u64 {
         self.max_scan_file_size_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+pub fn verify_config_permissions(uid: u32, mode: u32) -> Result<(), String> {
+    if uid != 0 {
+        return Err(format!(
+            "файл конфига должен принадлежать root (владелец uid {uid})"
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "файл конфига доступен для записи группе или другим (режим {:o})",
+            mode & 0o777
+        ));
+    }
+    Ok(())
+}
+
+fn read_config_text(path: &Path) -> Result<Option<String>, ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(ConfigError::Unsafe {
+                    path: path.to_path_buf(),
+                    message: String::from("символические ссылки запрещены"),
+                });
+            }
+            Err(error) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    error,
+                });
+            }
+        };
+        let metadata = file.metadata().map_err(|error| ConfigError::Io {
+            path: path.to_path_buf(),
+            error,
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(ConfigError::Unsafe {
+                path: path.to_path_buf(),
+                message: String::from("конфиг должен быть регулярным файлом"),
+            });
+        }
+        if metadata.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Unsafe {
+                path: path.to_path_buf(),
+                message: format!("размер конфига превышает {MAX_CONFIG_BYTES} байт"),
+            });
+        }
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            verify_config_permissions(metadata.uid(), metadata.mode()).map_err(|message| {
+                ConfigError::Unsafe {
+                    path: path.to_path_buf(),
+                    message,
+                }
+            })?;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| ConfigError::Io {
+                path: path.to_path_buf(),
+                error,
+            })?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Unsafe {
+                path: path.to_path_buf(),
+                message: format!("размер конфига превышает {MAX_CONFIG_BYTES} байт"),
+            });
+        }
+        let text = String::from_utf8(bytes).map_err(|_| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            message: String::from("конфиг не является корректным UTF-8"),
+        })?;
+        Ok(Some(text))
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    error,
+                });
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(ConfigError::Unsafe {
+                path: path.to_path_buf(),
+                message: String::from("конфиг должен быть регулярным файлом"),
+            });
+        }
+        if metadata.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Unsafe {
+                path: path.to_path_buf(),
+                message: format!("размер конфига превышает {MAX_CONFIG_BYTES} байт"),
+            });
+        }
+        let bytes = std::fs::read(path).map_err(|error| ConfigError::Io {
+            path: path.to_path_buf(),
+            error,
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            message: String::from("конфиг не является корректным UTF-8"),
+        })?;
+        Ok(Some(text))
     }
 }
 
@@ -330,5 +455,47 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("некорректный конфиг"));
         assert!(message.contains("helper.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let path = temp_path("symlink");
+        let target = path.with_file_name("real.json");
+        std::fs::write(&target, b"{}").unwrap();
+        symlink(&target, &path).unwrap();
+        let error = HelperConfig::load(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Unsafe { .. }));
+        assert!(error.to_string().contains("символические ссылки"));
+    }
+
+    #[test]
+    fn oversized_config_is_rejected() {
+        let path = temp_path("oversized");
+        let mut data = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+        data.extend_from_slice(b"{}");
+        std::fs::write(&path, data).unwrap();
+        let error = HelperConfig::load(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Unsafe { .. }));
+        assert!(error.to_string().contains("превышает"));
+    }
+
+    #[test]
+    fn non_regular_config_is_rejected() {
+        let path = temp_path("directory");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = HelperConfig::load(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Unsafe { .. }));
+        assert!(error.to_string().contains("регулярным файлом"));
+    }
+
+    #[test]
+    fn config_at_size_limit_is_accepted() {
+        let path = temp_path("limit");
+        let mut data = b"{}".to_vec();
+        data.resize(MAX_CONFIG_BYTES as usize, b' ');
+        std::fs::write(&path, data).unwrap();
+        assert!(HelperConfig::load(&path).is_ok());
     }
 }

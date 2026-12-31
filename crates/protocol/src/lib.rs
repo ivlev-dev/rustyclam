@@ -1,6 +1,7 @@
 pub mod client;
 pub mod ipc;
 pub mod notifications;
+pub mod path_serde;
 pub mod paths;
 pub mod protocol;
 pub mod types;

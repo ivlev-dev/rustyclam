@@ -35,6 +35,7 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Detection {
+    #[serde(with = "crate::path_serde")]
     pub path: PathBuf,
     pub signature: String,
 }
@@ -47,6 +48,7 @@ pub struct ScanConfig {
     pub scan_archives: bool,
     pub heuristic: bool,
     pub follow_symlinks: bool,
+    #[serde(with = "crate::path_serde::vec")]
     pub exclude_paths: Vec<PathBuf>,
 }
 
@@ -94,6 +96,7 @@ pub struct ScanReport {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: u64,
+    #[serde(with = "crate::path_serde::vec")]
     pub targets: Vec<PathBuf>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
@@ -114,15 +117,18 @@ impl ScanReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ScanEvent {
     Preparing {
+        #[serde(with = "crate::path_serde::vec")]
         targets: Vec<PathBuf>,
     },
     Started {
         total_files: u64,
+        #[serde(with = "crate::path_serde::vec")]
         targets: Vec<PathBuf>,
     },
     Progress {
         done: u64,
         total: u64,
+        #[serde(with = "crate::path_serde")]
         current: PathBuf,
         bytes: u64,
     },
@@ -130,6 +136,7 @@ pub enum ScanEvent {
         detection: Detection,
     },
     Warning {
+        #[serde(with = "crate::path_serde::option")]
         path: Option<PathBuf>,
         message: String,
     },
@@ -141,6 +148,7 @@ pub enum ScanEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineEntry {
     pub id: String,
+    #[serde(with = "crate::path_serde")]
     pub original_path: PathBuf,
     pub file_name: String,
     pub signature: String,
@@ -160,6 +168,7 @@ pub struct ScanSettings {
     pub scan_archives: bool,
     pub heuristic: bool,
     pub follow_symlinks: bool,
+    #[serde(with = "crate::path_serde::vec")]
     pub exclude_paths: Vec<PathBuf>,
 }
 
@@ -216,6 +225,7 @@ pub struct AppSettings {
     pub auto_update: bool,
     pub update_interval_hours: u32,
     pub scan: ScanSettings,
+    #[serde(with = "crate::path_serde::option")]
     pub database_path: Option<PathBuf>,
 }
 
@@ -242,6 +252,7 @@ pub struct EngineInfo {
     pub clamav_version: String,
     pub database_version: String,
     pub signatures: u64,
+    #[serde(with = "crate::path_serde")]
     pub database_path: PathBuf,
     pub databases_loaded: bool,
 }

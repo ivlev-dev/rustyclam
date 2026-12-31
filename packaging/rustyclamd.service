@@ -14,8 +14,12 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+RestrictRealtime=true
 LockPersonality=true
 SystemCallArchitectures=native
 

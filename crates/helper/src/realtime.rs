@@ -18,6 +18,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const PENDING_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const OVERFLOW_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(crate) fn should_log_overflow(last: &mut Option<Instant>, now: Instant) -> bool {
+    let allowed = match last {
+        Some(timestamp) => now.duration_since(*timestamp) >= OVERFLOW_LOG_INTERVAL,
+        None => true,
+    };
+    if allowed {
+        *last = Some(now);
+    }
+    allowed
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanVerdict {
@@ -273,15 +285,8 @@ fn handle_raw_event(
     event: RawEvent,
     last_overflow_log: &mut Option<Instant>,
 ) {
-    if is_overflow_event(event.mask) {
-        let should_log = match last_overflow_log {
-            Some(timestamp) => timestamp.elapsed() >= Duration::from_secs(10),
-            None => true,
-        };
-        if should_log {
-            crate::log::warn("очередь событий fanotify переполнена (FAN_Q_OVERFLOW)");
-            *last_overflow_log = Some(Instant::now());
-        }
+    if is_overflow_event(event.mask) && should_log_overflow(last_overflow_log, Instant::now()) {
+        crate::log::warn("очередь событий fanotify переполнена (FAN_Q_OVERFLOW)");
     }
     if !is_permission_event(event.mask) {
         if event.fd >= 0 {
@@ -304,15 +309,10 @@ fn handle_raw_event(
     match tx.try_send(task) {
         Ok(()) => {}
         Err(TrySendError::Full(task)) => {
-            let should_log = match last_overflow_log {
-                Some(timestamp) => timestamp.elapsed() >= Duration::from_secs(10),
-                None => true,
-            };
-            if should_log {
+            if should_log_overflow(last_overflow_log, Instant::now()) {
                 crate::log::warn(
                     "очередь обработки событий переполнена, разрешаем открытие (degraded)",
                 );
-                *last_overflow_log = Some(Instant::now());
             }
             respond(fan, task.fd.raw(), FAN_ALLOW);
             drop(task);
@@ -666,6 +666,63 @@ mod tests {
             wait_for_verdict(&slot, Duration::from_millis(10)),
             Some(ScanVerdict::Failed(_))
         ));
+    }
+
+    #[test]
+    fn overflow_logging_is_throttled() {
+        let mut last = None;
+        let now = Instant::now();
+        assert!(should_log_overflow(&mut last, now));
+        assert_eq!(last, Some(now));
+        assert!(!should_log_overflow(
+            &mut last,
+            now + Duration::from_secs(5)
+        ));
+        assert!(should_log_overflow(
+            &mut last,
+            now + Duration::from_secs(10)
+        ));
+        assert_eq!(last, Some(now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn overflow_event_allows_and_keeps_loop_alive() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyclam-helper-overflow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fan = match FanotifyFd::init() {
+            Ok(fan) => fan,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let (tx, rx) = sync_channel::<EventTask>(1);
+        let mut last = None;
+        let event = RawEvent {
+            len: 24,
+            mask: crate::fanotify::FAN_Q_OVERFLOW,
+            fd: -1,
+            pid: 0,
+        };
+        handle_raw_event(&fan, &tx, 0, event, &mut last);
+        let again = RawEvent {
+            len: 24,
+            mask: crate::fanotify::FAN_Q_OVERFLOW,
+            fd: -1,
+            pid: 0,
+        };
+        handle_raw_event(&fan, &tx, 0, again, &mut last);
+        assert!(last.is_some());
+        drop(tx);
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

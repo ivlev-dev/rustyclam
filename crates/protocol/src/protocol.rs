@@ -13,6 +13,7 @@ pub enum Request {
     Subscribe,
     Scan {
         id: String,
+        #[serde(with = "crate::path_serde::vec")]
         targets: Vec<PathBuf>,
         config: ScanConfig,
     },
@@ -29,6 +30,7 @@ pub enum Request {
     },
     QuarantineList,
     QuarantineAdd {
+        #[serde(with = "crate::path_serde")]
         path: PathBuf,
         signature: String,
     },
@@ -44,6 +46,7 @@ pub enum Request {
     },
     HistoryClear,
     ScanPath {
+        #[serde(with = "crate::path_serde")]
         path: PathBuf,
         config: Option<ScanConfig>,
     },
@@ -56,6 +59,7 @@ fn default_notifications() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    #[serde(with = "crate::path_serde")]
     pub database_path: PathBuf,
     pub scan: ScanConfig,
     pub realtime_protection: bool,
@@ -123,11 +127,13 @@ impl Default for SystemStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RealtimeEvent {
     Quarantined {
+        #[serde(with = "crate::path_serde")]
         path: PathBuf,
         signature: String,
         file_name: String,
     },
     QuarantineFailed {
+        #[serde(with = "crate::path_serde")]
         path: PathBuf,
         signature: String,
         error: String,
@@ -173,6 +179,7 @@ pub enum ServerMessage {
         entry: QuarantineEntry,
     },
     QuarantineRestored {
+        #[serde(with = "crate::path_serde")]
         path: PathBuf,
     },
     History {
@@ -406,6 +413,54 @@ mod tests {
         assert!(serialized.contains("\"notifications\":true"));
         let roundtrip: DaemonConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip, config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_roundtrip_and_legacy_strings_still_parse() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let raw = PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]));
+        let request = Request::ScanPath {
+            path: raw.clone(),
+            config: None,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("unix_bytes"));
+        let decoded: Request = serde_json::from_str(&json).unwrap();
+        match decoded {
+            Request::ScanPath { path, .. } => assert_eq!(path, raw),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let legacy: Request =
+            serde_json::from_str(r#"{"type":"scan_path","path":"/tmp/file"}"#).unwrap();
+        match legacy {
+            Request::ScanPath { path, .. } => assert_eq!(path, PathBuf::from("/tmp/file")),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let settings = AppSettings {
+            database_path: Some(raw.clone()),
+            scan: crate::types::ScanSettings {
+                exclude_paths: vec![raw.clone()],
+                ..crate::types::ScanSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, settings);
+        let legacy_settings: AppSettings = serde_json::from_str(
+            r#"{"database_path":"/var/lib/clamav","scan":{"exclude_paths":["/tmp/x"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_settings.database_path,
+            Some(PathBuf::from("/var/lib/clamav"))
+        );
+        assert_eq!(
+            legacy_settings.scan.exclude_paths,
+            vec![PathBuf::from("/tmp/x")]
+        );
     }
 
     #[test]

@@ -1137,6 +1137,25 @@ fn handle_scan_path(
     let _ = send_message(writer, &ServerMessage::Verdict { verdict });
 }
 
+fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_REPORT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "отчёт не является регулярным файлом допустимого размера",
+        ));
+    }
+    Ok(file)
+}
+
 fn handle_system_reports(writer: &mut Stream) {
     let directory = std::env::var_os("RUSTYCLAM_HELPER_REPORTS")
         .filter(|value| !value.is_empty())
@@ -1149,16 +1168,7 @@ fn handle_system_reports(writer: &mut Stream) {
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !metadata.file_type().is_file()
-                || metadata.file_type().is_symlink()
-                || metadata.len() > MAX_REPORT_BYTES
-            {
-                continue;
-            }
-            let Ok(file) = std::fs::File::open(&path) else {
+            let Ok(file) = open_report_file(&path) else {
                 continue;
             };
             let mut data = String::new();
@@ -2201,6 +2211,31 @@ mod tests {
 
         handle.stop();
         std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_reports_reject_symlinks_non_regular_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("reports-safe");
+        let target = root.join("target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        assert!(open_report_file(&target).is_ok());
+
+        let link = root.join("link.json");
+        symlink(&target, &link).unwrap();
+        assert!(open_report_file(&link).is_err());
+
+        let directory = root.join("dir.json");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(open_report_file(&directory).is_err());
+
+        let big = root.join("big.json");
+        let data = vec![b' '; MAX_REPORT_BYTES as usize + 1];
+        std::fs::write(&big, data).unwrap();
+        assert!(open_report_file(&big).is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

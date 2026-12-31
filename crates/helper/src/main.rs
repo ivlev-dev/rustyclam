@@ -14,6 +14,8 @@ mod fanotify;
 #[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
+mod inotify;
+#[cfg(target_os = "linux")]
 mod log;
 #[cfg(target_os = "linux")]
 mod marker;
@@ -28,6 +30,8 @@ mod signal;
 
 #[cfg(target_os = "linux")]
 use config::HelperConfig;
+#[cfg(all(test, target_os = "linux"))]
+use config::verify_config_permissions;
 #[cfg(target_os = "linux")]
 use engine::EngineProvider;
 #[cfg(target_os = "linux")]
@@ -36,8 +40,6 @@ use fanotify::{FanotifyFd, mark_watch_paths};
 use filter::PathFilters;
 #[cfg(target_os = "linux")]
 use realtime::RealtimeContext;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -61,7 +63,6 @@ fn run() -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/run/rustyclam"));
     validate_runtime_dir(&runtime_dir)?;
-    check_config_file_security(&config_path)?;
 
     let config = HelperConfig::load(&config_path).map_err(|error| error.to_string())?;
     crate::log::info(&format!(
@@ -108,6 +109,29 @@ fn run() -> Result<(), String> {
                         "fanotify on-access защита активна (марок: {total_marks}, потоков: {})",
                         config.worker_threads
                     ));
+                    let mut inode_watcher = if summary.inode_watch_paths.is_empty() {
+                        None
+                    } else {
+                        match inotify::InodeWatcher::start(
+                            fan.clone(),
+                            summary.inode_watch_paths.clone(),
+                            filters.clone(),
+                        ) {
+                            Ok(watcher) => {
+                                crate::log::info(&format!(
+                                    "inotify: наблюдение за новыми каталогами включено для {} путей",
+                                    summary.inode_watch_paths.len()
+                                ));
+                                Some(watcher)
+                            }
+                            Err(error) => {
+                                crate::log::warn(&format!(
+                                    "inotify: не удалось запустить наблюдение за новыми каталогами: {error}"
+                                ));
+                                None
+                            }
+                        }
+                    };
                     let ctx = Arc::new(RealtimeContext::new(
                         config.clone(),
                         &runtime_dir,
@@ -118,6 +142,9 @@ fn run() -> Result<(), String> {
                     let loop_result = realtime::run_event_loop(&fan, tx, std::process::id() as i32);
                     for handle in handles {
                         let _ = handle.join();
+                    }
+                    if let Some(watcher) = inode_watcher.as_mut() {
+                        watcher.stop();
                     }
                     if let Err(error) = loop_result {
                         fanotify_loop_error = Some(error.to_string());
@@ -168,47 +195,6 @@ fn validate_runtime_dir(path: &Path) -> Result<(), String> {
         return Err(String::from("runtime-каталог не может быть корнем /"));
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn verify_config_permissions(uid: u32, mode: u32) -> Result<(), String> {
-    if uid != 0 {
-        return Err(format!(
-            "файл конфига должен принадлежать root (владелец uid {uid})"
-        ));
-    }
-    if mode & 0o022 != 0 {
-        return Err(format!(
-            "файл конфига доступен для записи группе или другим (режим {:o})",
-            mode & 0o777
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn check_config_file_security(path: &Path) -> Result<(), String> {
-    let euid = unsafe { libc::geteuid() };
-    if euid != 0 {
-        return Ok(());
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "конфиг {} не должен быть символической ссылкой",
-                    path.display()
-                ));
-            }
-            verify_config_permissions(metadata.uid(), metadata.mode())
-                .map_err(|message| format!("небезопасный конфиг {}: {message}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "не удалось проверить конфиг {}: {error}",
-            path.display()
-        )),
-    }
 }
 
 #[cfg(target_os = "linux")]

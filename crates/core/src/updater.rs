@@ -48,8 +48,26 @@ const FRESHCLAM_MISSING_MESSAGE: &str = "freshclam.exe не найден в Prog
 ))]
 const FRESHCLAM_MISSING_MESSAGE: &str = "freshclam не найден в /usr/bin или /usr/local/bin";
 
+#[derive(Debug)]
 struct FileLock {
     _file: File,
+}
+
+fn is_unsafe_lock_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENOTDIR)
+    ) {
+        return true;
+    }
+    false
 }
 
 impl FileLock {
@@ -60,6 +78,10 @@ impl FileLock {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(CoreError::Update(
                 String::from("обновление баз данных уже выполняется другим процессом"),
             )),
+            Err(error) if is_unsafe_lock_error(&error) => Err(CoreError::Update(format!(
+                "небезопасный файл блокировки {}: {error}",
+                primary.display()
+            ))),
             Err(_) => {
                 let path = fallback_lock_path(database_dir);
                 match Self::open(&path) {
@@ -69,6 +91,10 @@ impl FileLock {
                             "обновление баз данных уже выполняется другим процессом",
                         )))
                     }
+                    Err(error) if is_unsafe_lock_error(&error) => Err(CoreError::Update(format!(
+                        "небезопасный файл блокировки {}: {error}",
+                        path.display()
+                    ))),
                     Err(error) => Err(CoreError::Update(format!(
                         "не удалось создать файл блокировки: {error}"
                     ))),
@@ -78,12 +104,28 @@ impl FileLock {
     }
 
     fn open(path: &Path) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "файл блокировки не является регулярным файлом",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.try_lock()?;
         Ok(Self { _file: file })
     }
@@ -1014,6 +1056,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(found, Some(second));
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn file_lock_creates_regular_file_with_private_mode() {
+        let dir = unique_temp_dir("lock");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let lock = FileLock::acquire(&dir).expect("acquire lock");
+        let path = dir.join(".rustyclam-update.lock");
+        let metadata = std::fs::metadata(&path).expect("lock metadata");
+        assert!(metadata.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lock_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = unique_temp_dir("lock-symlink");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep").expect("write target");
+        symlink(&target, dir.join(".rustyclam-update.lock")).expect("create symlink");
+        let error = FileLock::acquire(&dir).expect_err("symlink must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("небезопасный файл блокировки"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&target).expect("read target"), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lock_rejects_directory() {
+        let dir = unique_temp_dir("lock-dir");
+        std::fs::create_dir_all(dir.join(".rustyclam-update.lock")).expect("create dir");
+        let error = FileLock::acquire(&dir).expect_err("directory must be rejected");
+        assert!(
+            error.to_string().contains("небезопасный файл блокировки"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(has_libfreshclam)]

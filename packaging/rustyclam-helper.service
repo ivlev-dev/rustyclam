@@ -16,9 +16,14 @@ ProtectSystem=full
 ProtectHome=false
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+RestrictRealtime=true
 LockPersonality=true
+SystemCallArchitectures=native
 KillSignal=SIGTERM
 TimeoutStopSec=30
 

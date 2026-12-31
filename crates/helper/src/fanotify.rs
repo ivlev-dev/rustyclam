@@ -244,11 +244,12 @@ impl Drop for EventFd {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MarkSummary {
     pub mount_marks: usize,
     pub inode_dirs: usize,
     pub failed_watch_paths: usize,
+    pub inode_watch_paths: Vec<PathBuf>,
 }
 
 pub fn parse_mount_point(path: &Path, mountinfo: &str) -> PathBuf {
@@ -360,7 +361,10 @@ pub fn mark_watch_paths(
             }
         }
         match mark_inode_tree(fan, watch_path, filters) {
-            Ok(count) => summary.inode_dirs += count,
+            Ok(count) => {
+                summary.inode_dirs += count;
+                summary.inode_watch_paths.push(watch_path.clone());
+            }
             Err(error) => {
                 crate::log::warn(&format!(
                     "fanotify: не удалось установить inode-марки в {}: {error}",
