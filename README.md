@@ -4,8 +4,8 @@
 
 Поддерживаемые платформы:
 - **Linux (Wayland)**: полная функциональность — UI, daemon, фоновый inotify-watcher, helper с fanotify on-access, системный плановый скан, трей `ksni`, systemd-юниты. Пакеты в AUR: `rustyclam` (сборка из исходников с `-C target-cpu=native`) и `rustyclam-bin` (готовый бинарник: определяет x86_64 v1/v2/v3/v4 или arm64 и скачивает соответствующий пакет из GitHub Releases).
-- **macOS**: UI (GPUI), daemon (Unix-сокет), сканирование/карантин/обновление баз ClamAV, фоновая защита inotify-аналога (`notify`); установочный образ `RustyClam-*.dmg` (`.app` с вложенными ClamAV dylib, `freshclam`, `certs`). Helper/fanotify/systemd/трей недоступны.
-- **Windows**: UI (GPUI), daemon (loopback TCP + токен-рукопожатие вместо Unix-сокета), сканирование/карантин/обновление баз ClamAV, фоновая защита; установщики MSI для amd64 и arm64 с вложенными DLL ClamAV, `freshclam.exe`, `certs`. Helper/fanotify/systemd/трей недоступны.
+- **macOS**: UI (GPUI), daemon (Unix-сокет), сканирование/карантин/обновление баз ClamAV, фоновая защита inotify-аналога (`notify`), нативный трей (`tray-icon` + `tao`), автозапуск через LaunchAgent (`~/Library/LaunchAgents/org.rustyclam.daemon.plist`); daemon работает как фоновая программа (Accessory, без иконки в Dock). Установочный образ `RustyClam-*.dmg` (`.app` с вложенными ClamAV dylib, `freshclam`, `certs`). Helper/fanotify/systemd недоступны.
+- **Windows**: UI (GPUI), daemon (loopback TCP + токен-рукопожатие вместо Unix-сокета), сканирование/карантин/обновление баз ClamAV, фоновая защита, нативный трей (`tray-icon` + `tao`), автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (значение `RustyClamDaemon`); release-сборка `rustyclamd.exe` использует GUI-subsystem (без консольного окна). Установщики MSI для amd64 и arm64 с вложенными DLL ClamAV, `freshclam.exe`, `certs`. Helper/fanotify/systemd недоступны.
 - **Форматы релизов**: Arch `.pkg.tar.zst`, `.deb` (Ubuntu и Debian), `.rpm` (Fedora и openSUSE), AppImage, Flatpak, Snap — для amd64 (`x86_64_v1`…`v4`) и arm64; macOS DMG (`x86_64`, `arm64`); Windows MSI (`amd64`, `arm64`). Все сборки — с `lto = "thin"`, `codegen-units = 1`. В Flatpak/Snap/AppImage доступны UI + daemon + сканирование (без привилегированного helper/fanotify/systemd).
 
 ## Возможности
@@ -15,8 +15,8 @@
 - **Одно окно.** Повторный запуск приложения или клик по значку в трее не создают новое окно: единственный экземпляр защищён `flock` на `ui.lock` (без гонки `remove_file`), повторный процесс активирует открытое окно или запускает быструю проверку и выходит.
 - **Демон `rustyclamd`** — отдельный процесс, который держит загруженный движок и базы в памяти постоянно, обслуживает UI по Unix-сокету и обеспечивает фоновую защиту:
   - повторный запуск окна не перезагружает базы;
-  - автозапуск при входе в систему (XDG autostart + systemd user unit с `WantedBy=default.target` в `packaging/`, hardening-опции systemd);
-  - значок в трее (StatusNotifierItem через `ksni`) с меню «Открыть RustyClam», «Проверить компьютер», «Выход»;
+  - автозапуск при входе в систему: Linux — XDG desktop entry (`~/.config/autostart/rustyclamd.desktop`) и systemd user unit с `WantedBy=default.target` в `packaging/` (hardening-опции systemd); Windows — значение `RustyClamDaemon` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; macOS — LaunchAgent `~/Library/LaunchAgents/org.rustyclam.daemon.plist` (`RunAtLoad`, `ProcessType=Background`, `LimitLoadToSessionType=Aqua`);
+  - значок в трее с меню «Открыть RustyClam», «Проверить компьютер», «Выход» (Ru/En), левый клик открывает UI, «Выход» останавливает демон: Linux — StatusNotifierItem через `ksni`, Windows/macOS — нативный трей через `tray-icon` + `tao`;
   - одна копия демона защищена lock-файлом, права сокета `0600`/каталога `0700`, проверка `SO_PEERCRED` (только свой UID);
   - протокол JSON-lines: `Status`, `Subscribe`, `Scan`, `Cancel`, `Update`, `SetConfig`, `GetSettings`, `SaveSettings`, `QuarantineList/Add/Restore/Delete`, `HistoryList/Delete/Clear`, `ScanPath`, `SystemReports`. Настройки, история и карантин изменяются только через демон (единый писатель, права `0600`, атомарная запись с `fsync`).
 - **Обновление баз**: ручное обновление из UI и опциональное автообновление (по умолчанию выключено, включается в настройках; интервал по умолчанию 24 ч). Скачивание через `libfreshclam` (с межпроцессной блокировкой `flock`, с корректно заданным каталогом сертификатов), при отсутствии `libfreshclam` — fallback на `/usr/bin/freshclam`. Движок перезагружается только если базы реально обновились. Если системный каталог `/var/lib/clamav` недоступен на запись, daemon использует `~/.local/share/rustyclam/database` и при первом запуске копирует туда существующие базы. UI предупреждает баннером, если база старше 3 суток.
@@ -73,7 +73,7 @@ crates/app       — Apache-2.0: GPUI-приложение rustyclam (Wayland). 
 
 - **Linux (Arch)**: зависимости `clamav wayland libxkbcommon fontconfig vulkan-icd-loader`, для сборки `cargo rust pkgconf clang cmake vulkan-headers`.
 - **macOS**: `brew install clamav pkg-config`, затем `cargo build --release --locked -p rustyclam-app -p rustyclam-daemon`; `libclamav`/`libfreshclam` ищутся через pkg-config или Homebrew-префиксы (`/opt/homebrew`, `/usr/local`).
-- **Windows (MSVC)**: скачайте официальный `clamav-1.5.5.win.x64.zip`, задайте `CLAMAV_LIB_DIR` (каталог с `clamav.lib`, `freshclam.lib`) и `CLAMAV_INCLUDE_DIR` (каталог `include`), затем `cargo build --release --locked -p rustyclam-app -p rustyclam-daemon`; рядом с `.exe` должны лежать DLL ClamAV и `freshclam.exe`.
+- **Windows (MSVC)**: скачайте официальный `clamav-1.5.5.win.x64.zip`, задайте `CLAMAV_LIB_DIR` (каталог с `clamav.lib`, `freshclam.lib`) и `CLAMAV_INCLUDE_DIR` (каталог `include`), затем `cargo build --release --locked -p rustyclam-app -p rustyclam-daemon`; рядом с `.exe` должны лежать DLL ClamAV и `freshclam.exe`. Release-сборка `rustyclamd.exe` использует GUI-subsystem (без консольного окна), поэтому по умолчанию лог пишется в файл.
 
 ```bash
 cargo build --release --workspace
@@ -128,10 +128,10 @@ cargo fmt --all -- --check
 - `rustyclam-protocol` (13 тестов) — DTO, сериализация запросов/событий, санитизация, обратная совместимость настроек, `UpdateFinished` в `request_once_timeout`.
 - `clamav-sys` (3 теста) — константы и layout `fc_config`.
 - `rustyclam-core` (64 теста) — детекция EICAR, классификация статусов (включая ошибки сбора, обрезку лимитов, `completed_with_errors`/`failed`), паритет 1/N потоков, лимит потоков, отмена через callback ClamAV, потоковый карантин (большие файлы, порча чанка, права/mtime, конкурентность, симлинки, повреждённый индекс, атомарный restore), история (включая backup повреждённого файла), настройки, обновления (HTTPS-зеркало, `certs_directory`/`temp_directory`, блокировка загрузки баз на время обновления).
-- `rustyclam-daemon` (19 тестов) — протокол, скан/отмена/карантин/история/настройки через сокет, `ScanPath`, `Status`, realtime EICAR → карантин, автозапуск, выход/удаление подписчиков, дедупликация realtime.
+- `rustyclam-daemon` (33 теста) — протокол, скан/отмена/карантин/история/настройки через сокет, `ScanPath`, `Status`, realtime EICAR → карантин, автозапуск, трей, выход/удаление подписчиков, дедупликация realtime.
 - `rustyclam-helper` (41 тест + 1 интеграционный под root) — конфиг и валидация, фильтры, кэш с `ctime`, marker/синглтон, разбор fanotify-событий, ожидание вердикта, отчёты, планировщик.
 - `rustyclam-app` (29 тестов) — i18n RU/EN, форматирование, пикер, блокировка единственного экземпляра, статусы, устаревание баз, строгая проверка ответов, синхронизация истории.
-- CI (`.github/workflows/ci.yml`): fmt, clippy `-D warnings`, проверка лицензионной границы UI, тесты с установленным ClamAV и обновлёнными базами.
+- CI (`.github/workflows/ci.yml`): fmt, clippy `-D warnings`, проверка лицензионной границы UI, тесты с установленным ClamAV и обновлёнными базами; в jobs `build-macos` и `build-windows` после сборки также запускаются тесты демона (`cargo test --locked -p rustyclam-daemon --lib`) с путями к ClamAV SDK.
 
 ## Безопасность и модель угроз
 
@@ -141,7 +141,7 @@ cargo fmt --all -- --check
 - **Фоновая защита и helper.** Внутренние каталоги исключены; симлинки по умолчанию не обходятся; watcher использует ограниченный канал и дебаунс, для realtime-проверки путь канонизируется и проверяется на симлинк. Helper запускается от root через systemd (`NoNewPrivileges=true`, `ProtectSystem=full`, `ProtectHome=false` для доступа к сканируемым каталогам), конфиг устанавливается `0600` и проверяется на владельца/запись для root, карантин root-only (`0700`), отчёты читаемы daemon для отображения в истории. Имеет защиту от повторного запуска (`flock`), обрабатывает рекурсивные fanotify-события, не доверяет пользовательскому сокету, не следует симлинкам и не кэширует неудачный карантин. Если базы/движок недоступны или очередь переполнена, on-access не блокирует систему (fail-open с записью в журнал); при дубликате во время скана и таймауте — `FAN_DENY`.
 - **UI.** Действия с файлами требуют подтверждения и выполняются в фоне; обрыв связи с демоном переводит скан в ошибку; `ui.sock`/`ui.lock` создаются в каталоге `0700` с правами `0600`; лицензионная граница от GPL-крейтов проверяется в CI.
 - **Данные.** Каталоги `0700`, файлы настроек/истории `0600`, запись атомарная (`create_new` + `O_NOFOLLOW` + `fsync` файла и каталога); повреждённые `settings.json`/`history.json` не приводят к панике.
-- **Логи.** Демон и helper пишут структурированные строки с RFC3339 в stderr (journald) и (для демона) опционально в `RUSTYCLAM_LOG_FILE` с ротацией ~1 МиБ; содержимое файлов не логируется.
+- **Логи.** Демон и helper пишут структурированные строки с RFC3339 в stderr (journald) и (для демона) в `RUSTYCLAM_LOG_FILE` с ротацией ~1 МиБ; на Windows в release-сборке с GUI-subsystem (без консольного окна) лог по умолчанию пишется в файл. Содержимое файлов не логируется.
 
 ## Отладочные переменные окружения
 

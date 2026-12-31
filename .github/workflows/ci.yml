@@ -95,6 +95,11 @@ jobs:
           echo "CLAMAV_INCLUDE_DIR=$HOME/clamav-sdk/usr/local/clamav/include" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --locked -p rustyclam-app -p rustyclam-daemon
+      - name: Test daemon
+        run: |
+          export DYLD_LIBRARY_PATH="$CLAMAV_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          export PATH="$CLAMAV_LIB_DIR:$PATH"
+          cargo test --locked -p rustyclam-daemon --lib -- --skip server::
 
   build-windows:
     runs-on: windows-latest
@@ -123,3 +128,11 @@ jobs:
           $env:CLAMAV_LIB_DIR = $clamav
           $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav "include"
           cargo build --locked -p rustyclam-app -p rustyclam-daemon
+      - name: Test daemon
+        shell: pwsh
+        run: |
+          $clamav = "C:\clamav\clamav-1.5.5.win.x64"
+          $env:CLAMAV_LIB_DIR = $clamav
+          $env:CLAMAV_INCLUDE_DIR = Join-Path $clamav "include"
+          $env:PATH = "$clamav;$env:PATH"
+          cargo test --locked -p rustyclam-daemon --lib -- --skip server::
