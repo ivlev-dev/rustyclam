@@ -50,6 +50,10 @@ pub enum Request {
     SystemReports,
 }
 
+fn default_notifications() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub database_path: PathBuf,
@@ -60,6 +64,8 @@ pub struct DaemonConfig {
     pub realtime_threads: u32,
     pub auto_update: bool,
     pub update_interval_hours: u32,
+    #[serde(default = "default_notifications")]
+    pub notifications: bool,
 }
 
 impl DaemonConfig {
@@ -73,6 +79,7 @@ impl DaemonConfig {
             realtime_threads: settings.realtime_threads.clamp(1, 16),
             auto_update: settings.auto_update,
             update_interval_hours: settings.update_interval_hours.clamp(1, 168),
+            notifications: settings.notifications,
         }
     }
 
@@ -360,6 +367,48 @@ mod tests {
     }
 
     #[test]
+    fn from_settings_copies_notifications() {
+        let mut settings = AppSettings {
+            notifications: false,
+            ..AppSettings::default()
+        };
+        let config = DaemonConfig::from_settings(&settings, PathBuf::from("/var/lib/clamav"));
+        assert!(!config.notifications);
+        settings.notifications = true;
+        let config = DaemonConfig::from_settings(&settings, PathBuf::from("/var/lib/clamav"));
+        assert!(config.notifications);
+    }
+
+    #[test]
+    fn config_without_notifications_deserializes_as_enabled() {
+        let json = r#"{
+            "database_path": "/var/lib/clamav",
+            "scan": {
+                "max_file_size_mb": 100,
+                "max_file_count": 1000,
+                "max_recursion": 10,
+                "scan_archives": true,
+                "heuristic": true,
+                "follow_symlinks": false,
+                "exclude_paths": []
+            },
+            "realtime_protection": true,
+            "language": "ru",
+            "scan_threads": 4,
+            "realtime_threads": 2,
+            "auto_update": true,
+            "update_interval_hours": 24
+        }"#;
+        let config: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert!(config.notifications);
+
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(serialized.contains("\"notifications\":true"));
+        let roundtrip: DaemonConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, config);
+    }
+
+    #[test]
     fn config_engine_differs_only_for_database_path() {
         let base = DaemonConfig {
             database_path: PathBuf::from("/var/lib/clamav"),
@@ -370,6 +419,7 @@ mod tests {
             realtime_threads: 2,
             auto_update: true,
             update_interval_hours: 24,
+            notifications: true,
         };
         let mut other = base.clone();
         other.realtime_protection = false;

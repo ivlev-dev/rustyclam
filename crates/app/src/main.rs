@@ -4,6 +4,7 @@ mod gauge;
 mod i18n;
 mod icons;
 mod picker;
+mod platform;
 mod theme;
 mod views;
 mod widgets;
@@ -82,6 +83,7 @@ fn main() {
         );
         std::process::exit(1);
     }
+    rustyclam_protocol::notifications::prepare();
     let paths = resolve_paths();
     let _ = paths.ensure_dirs();
     let socket_path = paths.ui_socket_path();
@@ -122,6 +124,14 @@ fn main() {
         };
         cx.open_window(options, move |window, cx| {
             let app = cx.new(RustyClamApp::new);
+            let allow_close = app.read(cx).allow_close.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                if crate::platform::should_close(&allow_close) {
+                    return true;
+                }
+                crate::platform::hide_window(window, cx);
+                false
+            });
             app.update(cx, |app, cx| {
                 app.start_single_instance(window, cx, listener);
             });

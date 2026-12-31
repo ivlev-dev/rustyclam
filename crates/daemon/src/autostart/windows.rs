@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use winreg::HKCU;
 use winreg::RegKey;
+use winreg::enums::KEY_SET_VALUE;
 
 use super::build_windows_command_line;
 
@@ -36,7 +37,7 @@ fn set_enabled_at_value(
     enabled: bool,
 ) -> io::Result<()> {
     if !enabled {
-        let key = match root.open_subkey(subkey) {
+        let key = match root.open_subkey_with_flags(subkey, KEY_SET_VALUE) {
             Ok(key) => key,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),

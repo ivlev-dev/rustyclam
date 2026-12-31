@@ -353,6 +353,10 @@ fn is_internal_path(state: &SharedState, path: &Path) -> bool {
     dirs.iter().any(|dir| path.starts_with(dir))
 }
 
+fn should_notify(master_enabled: bool, config_notifications: bool) -> bool {
+    master_enabled && config_notifications
+}
+
 fn spawn_notification(body: String) {
     std::thread::spawn(move || {
         DesktopNotifier.notify("RustyClam", &body);
@@ -551,7 +555,7 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
                     },
                 },
             );
-            if state.notify {
+            if should_notify(state.notify, config.notifications) {
                 notify_quarantined(config.language, file_name);
             }
         }
@@ -575,7 +579,7 @@ fn process_realtime_file(state: &Arc<SharedState>, path: &Path) {
                     },
                 },
             );
-            if state.notify {
+            if should_notify(state.notify, config.notifications) {
                 notify_quarantine_failed(config.language, name);
             }
         }
@@ -1566,7 +1570,16 @@ mod tests {
             realtime_threads: 2,
             auto_update: false,
             update_interval_hours: 24,
+            notifications: true,
         }
+    }
+
+    #[test]
+    fn notification_requires_master_and_config_flags() {
+        assert!(should_notify(true, true));
+        assert!(!should_notify(false, true));
+        assert!(!should_notify(true, false));
+        assert!(!should_notify(false, false));
     }
 
     fn connect_subscribed(socket: &Path) -> (Stream, BufReader<Stream>) {
@@ -2026,6 +2039,7 @@ mod tests {
         assert_eq!(settings.scan.max_file_size_mb, 100);
         settings.language = Language::En;
         settings.theme = ThemeMode::Dark;
+        settings.notifications = false;
         settings.autostart = false;
         settings.auto_update = false;
         settings.scan_threads = 0;
@@ -2051,6 +2065,7 @@ mod tests {
         };
         assert_eq!(loaded.language, Language::En);
         assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(!loaded.notifications);
         assert!(!loaded.autostart);
         assert!(!loaded.auto_update);
         assert_eq!(loaded.scan_threads, 1);

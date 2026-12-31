@@ -20,6 +20,8 @@ use rustyclam_protocol::types::{
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const STALE_DATABASE_AGE_SECS: u64 = 3 * 24 * 60 * 60;
@@ -269,20 +271,26 @@ struct SettingsSaveRequest {
     settings: AppSettings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiSignal {
     Activate,
     QuickScan,
+    Quit,
+}
+
+fn parse_ui_signal(command: &str) -> UiSignal {
+    match command.trim() {
+        "quit" => UiSignal::Quit,
+        "scan-quick" => UiSignal::QuickScan,
+        _ => UiSignal::Activate,
+    }
 }
 
 fn read_ui_signal(mut stream: Stream) -> UiSignal {
     let mut buffer = [0u8; 64];
     let count = stream.read(&mut buffer).unwrap_or(0);
     let command = String::from_utf8_lossy(&buffer[..count]);
-    if command.contains("scan-quick") {
-        UiSignal::QuickScan
-    } else {
-        UiSignal::Activate
-    }
+    parse_ui_signal(&command)
 }
 
 pub struct RustyClamApp {
@@ -319,6 +327,7 @@ pub struct RustyClamApp {
     auto_scan_pending: bool,
     auto_scan_target: Option<PathBuf>,
     pending_quick_scan: bool,
+    pub(crate) allow_close: Arc<AtomicBool>,
 }
 
 impl RustyClamApp {
@@ -364,6 +373,7 @@ impl RustyClamApp {
                 == Some("quick"),
             auto_scan_target: std::env::var_os("RUSTYCLAM_AUTO_TARGET").map(PathBuf::from),
             pending_quick_scan: false,
+            allow_close: Arc::new(AtomicBool::new(false)),
         };
         app.connect_to_daemon(cx);
         app.start_settings_worker();
@@ -418,14 +428,19 @@ impl RustyClamApp {
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(signal) = rx.recv().await {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    window.activate_window();
-                    cx.activate(true);
-                    if matches!(signal, UiSignal::QuickScan) {
-                        if app.engine_ready() && !app.is_scanning() {
-                            app.start_quick_scan(cx);
-                        } else if !app.engine_ready() {
-                            app.pending_quick_scan = true;
+                let _ = this.update_in(cx, |app, window, cx| match signal {
+                    UiSignal::Quit => {
+                        app.allow_close.store(true, Ordering::SeqCst);
+                        cx.quit();
+                    }
+                    UiSignal::Activate | UiSignal::QuickScan => {
+                        crate::platform::show_window(window, cx);
+                        if matches!(signal, UiSignal::QuickScan) {
+                            if app.engine_ready() && !app.is_scanning() {
+                                app.start_quick_scan(cx);
+                            } else if !app.engine_ready() {
+                                app.pending_quick_scan = true;
+                            }
                         }
                     }
                 });
@@ -1151,12 +1166,22 @@ impl RustyClamApp {
             return;
         }
         std::thread::spawn(move || {
-            let _ = notify_rust::Notification::new()
+            #[cfg(target_os = "macos")]
+            {
+                static APPLICATION: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                APPLICATION.get_or_init(|| {
+                    let _ = notify_rust::set_application(rustyclam_protocol::notifications::APP_ID);
+                });
+            }
+            let mut notification = notify_rust::Notification::new();
+            notification
                 .appname("RustyClam")
                 .summary("RustyClam")
                 .body(&body)
-                .timeout(notify_rust::Timeout::Milliseconds(6000))
-                .show();
+                .timeout(notify_rust::Timeout::Milliseconds(6000));
+            #[cfg(target_os = "windows")]
+            notification.app_id(rustyclam_protocol::notifications::APP_ID);
+            let _ = notification.show();
         });
     }
 
@@ -2158,6 +2183,31 @@ mod tests {
         assert!(applied);
         assert_eq!(untouched.scan_threads, 2);
         assert_eq!(untouched_confirmed.scan_threads, 2);
+    }
+
+    fn signal_roundtrip(command: &str) -> UiSignal {
+        use std::io::Write;
+        let root = temp_root("signal");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ui.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let mut stream = Stream::connect(&path).unwrap();
+        stream.write_all(command.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let accepted = listener.accept().unwrap();
+        let signal = read_ui_signal(accepted);
+        drop(stream);
+        let _ = std::fs::remove_dir_all(&root);
+        signal
+    }
+
+    #[test]
+    fn ui_signals_are_parsed_from_socket() {
+        assert_eq!(signal_roundtrip("quit\n"), UiSignal::Quit);
+        assert_eq!(signal_roundtrip("quit"), UiSignal::Quit);
+        assert_eq!(signal_roundtrip("activate\n"), UiSignal::Activate);
+        assert_eq!(signal_roundtrip("scan-quick\n"), UiSignal::QuickScan);
+        assert_eq!(signal_roundtrip("unknown\n"), UiSignal::Activate);
     }
 
     #[test]

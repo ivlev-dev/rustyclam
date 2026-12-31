@@ -4946,9 +4946,11 @@ dependencies = [
  "gpui_platform",
  "notify-rust",
  "rand 0.8.8",
+ "raw-window-handle",
  "rustyclam-protocol",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5013,6 +5015,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "winreg",
 ]
 
 [[package]]

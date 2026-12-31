@@ -25,6 +25,7 @@ mod tests {
                 realtime_threads: 2,
                 auto_update: true,
                 update_interval_hours: 24,
+                notifications: true,
             },
         };
         let payload = serde_json::to_string(&request).unwrap();

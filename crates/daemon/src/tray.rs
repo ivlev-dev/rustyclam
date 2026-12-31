@@ -43,6 +43,7 @@ pub(crate) fn tray_labels(language: Language) -> TrayLabels {
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn icon_pixels() -> (i32, i32, Vec<u8>) {
     const SIZE: i32 = 64;
     let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
@@ -85,6 +86,50 @@ pub(crate) fn icon_pixels() -> (i32, i32, Vec<u8>) {
         }
     }
     (SIZE, SIZE, data)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn icon_template_pixels() -> (i32, i32, Vec<u8>) {
+    const SIZE: i32 = 64;
+    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let center_x = 32.0f32;
+    let center_y = 32.0f32;
+    let shell_center_x = 32.0f32;
+    let shell_center_y = 42.0f32;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = fx - center_x;
+            let dy = fy - center_y;
+            let radius = (dx * dx + dy * dy).sqrt();
+            let on_ring = (26.0..=31.0).contains(&radius);
+            let sx = fx - shell_center_x;
+            let sy = fy - shell_center_y;
+            let shell_radius = (sx * sx + sy * sy).sqrt();
+            let angle = sy.atan2(sx);
+            let within_arc = sy <= 2.0 && (-std::f32::consts::PI + 0.15..=-0.15).contains(&angle);
+            let on_shell = within_arc
+                && [9.0f32, 16.0, 23.0, 29.0]
+                    .iter()
+                    .any(|ring| (shell_radius - ring).abs() <= 1.5);
+            let alpha = if on_ring || on_shell { 255u8 } else { 0u8 };
+            data.extend_from_slice(&[0, 0, 0, alpha]);
+        }
+    }
+    (SIZE, SIZE, data)
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+    allow(dead_code)
+)]
+pub(crate) fn notify_ui_quit(socket_path: &Path) {
+    use std::io::Write;
+    let ui_socket = socket_path.with_file_name("ui.sock");
+    if let Ok(mut stream) = crate::client::connect(&ui_socket) {
+        let _ = stream.write_all(b"quit\n");
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -276,6 +321,7 @@ mod linux {
                     label: labels.quit,
                     activate: Box::new(|tray: &mut Self, _token| {
                         tray.stop.store(true, Ordering::SeqCst);
+                        super::notify_ui_quit(&tray.socket_path);
                         let _ = std::fs::remove_file(&tray.socket_path);
                     }),
                     ..Default::default()
@@ -354,16 +400,25 @@ mod desktop {
             scan: scan.id().clone(),
             quit: quit.id().clone(),
         };
-        let (width, height, data) = super::icon_pixels();
-        let icon = tray_icon::Icon::from_rgba(data, width as u32, height as u32)
-            .map_err(|error| error.to_string())?;
-        let tray = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_icon(icon)
             .with_tooltip(tooltip)
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|error| error.to_string())?;
+            .with_menu_on_left_click(false);
+        #[cfg(target_os = "macos")]
+        let builder = {
+            let (width, height, data) = super::icon_template_pixels();
+            let icon = tray_icon::Icon::from_rgba(data, width as u32, height as u32)
+                .map_err(|error| error.to_string())?;
+            builder.with_icon_templated(icon)
+        };
+        #[cfg(target_os = "windows")]
+        let builder = {
+            let (width, height, data) = super::icon_pixels();
+            let icon = tray_icon::Icon::from_rgba(data, width as u32, height as u32)
+                .map_err(|error| error.to_string())?;
+            builder.with_icon(icon)
+        };
+        let tray = builder.build().map_err(|error| error.to_string())?;
         Ok(TrayState { _tray: tray, ids })
     }
 
@@ -429,6 +484,7 @@ mod desktop {
                         }
                     } else if event.id == state.ids.quit {
                         stop.store(true, Ordering::SeqCst);
+                        super::notify_ui_quit(&socket_path);
                         let _ = std::fs::remove_file(&socket_path);
                         *control_flow = ControlFlow::Exit;
                     }
@@ -446,6 +502,7 @@ mod desktop {
                 }
                 Event::UserEvent(UserEvent::Exit) => {
                     stop.store(true, Ordering::SeqCst);
+                    super::notify_ui_quit(&socket_path);
                     let _ = std::fs::remove_file(&socket_path);
                     *control_flow = ControlFlow::Exit;
                 }
@@ -532,6 +589,29 @@ mod tests {
         assert!(opaque);
         assert!(transparent);
         assert!(data.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn icon_template_pixels_has_monochrome_alpha_mask() {
+        let (width, height, data) = icon_template_pixels();
+        assert_eq!(width, 64);
+        assert_eq!(height, 64);
+        assert_eq!(data.len(), 64 * 64 * 4);
+        let mut opaque = false;
+        let mut transparent = false;
+        for pixel in data.as_chunks::<4>().0 {
+            assert_eq!([pixel[0], pixel[1], pixel[2]], [0, 0, 0]);
+            if pixel[3] == 255 {
+                opaque = true;
+            }
+            if pixel[3] == 0 {
+                transparent = true;
+            }
+        }
+        assert!(opaque);
+        assert!(transparent);
+        let (_, _, colored) = icon_pixels();
+        assert_ne!(data, colored);
     }
 
     #[test]
