@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "clamav-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pkg-config",
 ]
@@ -4938,7 +4938,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyclam-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4955,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "rustyclam-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "rustyclam-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4994,7 +4994,7 @@ dependencies = [
 
 [[package]]
 name = "rustyclam-helper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "libc",
@@ -5007,7 +5007,7 @@ dependencies = [
 
 [[package]]
 name = "rustyclam-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
