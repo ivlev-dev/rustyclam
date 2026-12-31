@@ -547,6 +547,7 @@ mod ffi {
 
     pub(super) fn build_fc_config(
         database_directory: &CString,
+        temp_directory: &CString,
         certs_directory: &CString,
     ) -> fc_config {
         fc_config {
@@ -566,9 +567,73 @@ mod ffi {
             proxy_username: std::ptr::null(),
             proxy_password: std::ptr::null(),
             database_directory: database_directory.as_ptr(),
-            temp_directory: database_directory.as_ptr(),
+            temp_directory: temp_directory.as_ptr(),
             certs_directory: certs_directory.as_ptr(),
             fips_limits: false,
+        }
+    }
+
+    pub(super) struct TempUpdateDir {
+        path: PathBuf,
+    }
+
+    impl TempUpdateDir {
+        pub(super) fn create(database_dir: &Path) -> Result<Self> {
+            for _ in 0..16 {
+                let path = database_dir.join(format!(
+                    ".rustyclam-update-tmp-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(CoreError::Update(format!(
+                            "не удалось создать временный каталог обновления: {error}"
+                        )));
+                    }
+                }
+            }
+            Err(CoreError::Update(String::from(
+                "не удалось создать временный каталог обновления",
+            )))
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempUpdateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct CwdGuard {
+        original: Option<PathBuf>,
+    }
+
+    impl CwdGuard {
+        fn capture() -> Self {
+            Self {
+                original: std::env::current_dir().ok(),
+            }
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            if let Some(path) = &self.original {
+                let _ = std::env::set_current_dir(path);
+            }
         }
     }
 
@@ -588,8 +653,12 @@ mod ffi {
         progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<UpdateOutcome> {
         let db_dir = path_to_cstring(database_dir)?;
+        let temp_dir = TempUpdateDir::create(database_dir)?;
+        let temp_dir_c = path_to_cstring(temp_dir.path())?;
         let certs_dir = certs_directory();
-        let mut config = build_fc_config(&db_dir, &certs_dir);
+        let mut config = build_fc_config(&db_dir, &temp_dir_c, &certs_dir);
+        let _cwd_guard = CwdGuard::capture();
+        let _temp_guard = temp_dir;
 
         let mut context = CallbackContext { progress };
 
@@ -952,13 +1021,15 @@ mod tests {
     fn fc_config_contains_non_null_certs_directory() {
         use std::ffi::{CStr, CString};
         let db_dir = CString::new("/tmp").expect("db path");
+        let temp_dir = CString::new("/tmp/rustyclam-temp").expect("temp path");
         let certs = ffi::certs_directory();
-        let config = ffi::build_fc_config(&db_dir, &certs);
+        let config = ffi::build_fc_config(&db_dir, &temp_dir, &certs);
         assert!(!config.database_directory.is_null());
         assert!(!config.temp_directory.is_null());
         assert!(!config.certs_directory.is_null());
         assert_eq!(config.database_directory, db_dir.as_ptr());
-        assert_eq!(config.temp_directory, db_dir.as_ptr());
+        assert_eq!(config.temp_directory, temp_dir.as_ptr());
+        assert_ne!(config.temp_directory, config.database_directory);
         assert_eq!(config.certs_directory, certs.as_ptr());
         let text = unsafe { CStr::from_ptr(config.certs_directory) }
             .to_str()
@@ -988,8 +1059,16 @@ mod tests {
         };
         #[cfg(not(unix))]
         let db_dir = CString::new(dir.to_string_lossy().into_owned()).expect("db path");
+        let temp = ffi::TempUpdateDir::create(&dir).expect("create temp dir");
+        #[cfg(unix)]
+        let temp_dir = {
+            use std::os::unix::ffi::OsStrExt;
+            CString::new(temp.path().as_os_str().as_bytes()).expect("temp path")
+        };
+        #[cfg(not(unix))]
+        let temp_dir = CString::new(temp.path().to_string_lossy().into_owned()).expect("temp path");
         let certs = ffi::certs_directory();
-        let mut config = ffi::build_fc_config(&db_dir, &certs);
+        let mut config = ffi::build_fc_config(&db_dir, &temp_dir, &certs);
         let ret = unsafe {
             fc::fc_set_fccb_download_complete(None);
             fc::fc_initialize(&mut config)
@@ -997,12 +1076,41 @@ mod tests {
         unsafe {
             fc::fc_cleanup();
         }
+        let temp_path = temp.path().to_path_buf();
+        drop(temp);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(!temp_path.exists());
         assert_eq!(
             ret,
             FC_SUCCESS,
             "fc_initialize failed: {}",
             ffi::error_text(ret)
         );
+    }
+
+    #[cfg(has_libfreshclam)]
+    #[test]
+    fn temp_update_dir_is_private_and_removed_on_drop() {
+        let root = unique_temp_dir("temp-update");
+        std::fs::create_dir_all(&root).expect("create root");
+        let path = {
+            let temp = ffi::TempUpdateDir::create(&root).expect("create temp dir");
+            let path = temp.path().to_path_buf();
+            assert!(path.is_dir());
+            assert_ne!(path, root);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path)
+                    .expect("temp metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            path
+        };
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
