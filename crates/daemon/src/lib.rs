@@ -8,13 +8,26 @@ pub use protocol::*;
 
 pub mod logging {
     use chrono::{SecondsFormat, Utc};
+    use std::ffi::OsStr;
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
     static LOG_LOCK: Mutex<()> = Mutex::new(());
+    static DEFAULT_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+    pub fn set_default_file(path: PathBuf) {
+        let _ = DEFAULT_LOG_FILE.set(path);
+    }
+
+    fn resolve_log_path(env_path: Option<&OsStr>, default_path: Option<&Path>) -> Option<PathBuf> {
+        env_path
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| default_path.map(Path::to_path_buf))
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         LOG_LOCK
@@ -56,10 +69,13 @@ pub mod logging {
         let line = format!("{timestamp} {level} {message}\n");
         let _guard = lock();
         let _ = std::io::stderr().write_all(line.as_bytes());
-        if let Some(path) = std::env::var_os("RUSTYCLAM_LOG_FILE")
-            && !path.is_empty()
-        {
-            append_file(Path::new(&path), &line);
+        let env_path = std::env::var_os("RUSTYCLAM_LOG_FILE");
+        let path = resolve_log_path(
+            env_path.as_deref(),
+            DEFAULT_LOG_FILE.get().map(PathBuf::as_path),
+        );
+        if let Some(path) = path {
+            append_file(&path, &line);
         }
     }
 
@@ -73,6 +89,40 @@ pub mod logging {
 
     pub fn error(message: impl AsRef<str>) {
         log("ERROR", message.as_ref());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn resolve_log_path_prefers_env() {
+            let env = Path::new("/tmp/rustyclam-env.log");
+            let default = Path::new("/tmp/rustyclam-default.log");
+            assert_eq!(
+                resolve_log_path(Some(env.as_os_str()), Some(default)),
+                Some(env.to_path_buf())
+            );
+        }
+
+        #[test]
+        fn resolve_log_path_falls_back_to_default_for_empty_env() {
+            let default = Path::new("/tmp/rustyclam-default.log");
+            assert_eq!(
+                resolve_log_path(Some(OsStr::new("")), Some(default)),
+                Some(default.to_path_buf())
+            );
+            assert_eq!(
+                resolve_log_path(None, Some(default)),
+                Some(default.to_path_buf())
+            );
+        }
+
+        #[test]
+        fn resolve_log_path_returns_none_without_sources() {
+            assert_eq!(resolve_log_path(None, None), None);
+            assert_eq!(resolve_log_path(Some(OsStr::new("")), None), None);
+        }
     }
 }
 

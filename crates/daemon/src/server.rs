@@ -961,11 +961,14 @@ fn handle_save_settings(state: &Arc<SharedState>, writer: &mut Stream, settings:
     let database_path = resolve_database_path(&settings);
     let config = DaemonConfig::from_settings(&settings, database_path);
     apply_config(state, config);
-    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustyclamd"));
-    if let Err(error) = crate::autostart::set_enabled(&program, "", settings.autostart) {
-        crate::logging::error(format!("autostart sync failed: {error}"));
-        send_error(writer, format!("autostart sync failed: {error}"));
-        return;
+    #[cfg(not(test))]
+    {
+        let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustyclamd"));
+        if let Err(error) = crate::autostart::set_enabled(&program, "", settings.autostart) {
+            crate::logging::error(format!("autostart sync failed: {error}"));
+            send_error(writer, format!("autostart sync failed: {error}"));
+            return;
+        }
     }
     let _ = send_message(writer, &ServerMessage::Ack);
 }
@@ -1458,6 +1461,10 @@ pub fn run_daemon() -> io::Result<()> {
     let paths = AppPaths::discover()
         .ok_or_else(|| io::Error::other("could not determine application directories"))?;
     paths.ensure_dirs().map_err(io::Error::other)?;
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("RUSTYCLAM_LOG_FILE").is_none_or(|value| value.is_empty()) {
+        crate::logging::set_default_file(paths.log_file());
+    }
     let settings = match SettingsStore::new(paths.settings_file()).load() {
         Ok(settings) => settings,
         Err(error) => {
@@ -1485,7 +1492,7 @@ pub fn run_daemon() -> io::Result<()> {
         watch_paths,
         notify: true,
     })?;
-    let _ = crate::tray::spawn(socket, language, handle.stop.clone());
+    crate::tray::run(socket, language, handle.stop.clone());
     while !handle.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1541,10 +1548,9 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "rustyclam-daemon-{}-{}-{}",
-            name,
+            "rc-{name}-{:x}-{:08x}",
             std::process::id(),
-            rand::random::<u64>()
+            rand::random::<u32>()
         ));
         std::fs::create_dir_all(&root).unwrap();
         root
