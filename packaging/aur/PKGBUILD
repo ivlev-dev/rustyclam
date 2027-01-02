@@ -1,7 +1,7 @@
 # Maintainer: ivlev.dev <ai@itegroup.ru>
 
 pkgname=rustyclam
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="Antivirus for Linux desktop powered by ClamAV with real-time and on-access protection"
 arch=('x86_64' 'aarch64')
