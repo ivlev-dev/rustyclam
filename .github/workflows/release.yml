@@ -402,7 +402,7 @@ jobs:
           runuser -u builder -- bash -lc "cd '$WORK/pkg' && makepkg -f --noconfirm"
           ls -lh "$WORK/pkg"/*.pkg.tar.zst
 
-          pkg="$(find "$WORK/pkg" -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          pkg="$(find "$WORK/pkg" -maxdepth 1 -name "rustyclam-${VERSION}-*.pkg.tar.zst" -print -quit)"
           test -n "$pkg"
           bsdtar -tf "$pkg" | sed 's:/$::' > "$WORK/pkg-files.txt"
           for rel in \
