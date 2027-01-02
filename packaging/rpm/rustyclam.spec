@@ -1,4 +1,4 @@
-%{!?pkgversion:%global pkgversion 0.1.2}
+%{!?pkgversion:%global pkgversion 0.1.3}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?pkgdistro:%global pkgdistro fedora}
 %{!?pkgfamily:%global pkgfamily fedora}
