@@ -407,11 +407,12 @@ impl ClamEngine {
             sys::CL_ENGINE_MAX_RECURSION,
             i64::try_from(config.max_recursion).unwrap_or(i64::MAX),
         )?;
-        set_num(
-            engine.raw,
-            sys::CL_ENGINE_MAX_FILES,
-            i64::try_from(config.max_file_count).unwrap_or(i64::MAX),
-        )?;
+        let max_files = if config.max_file_count == 0 {
+            i64::MAX
+        } else {
+            i64::try_from(config.max_file_count).unwrap_or(i64::MAX)
+        };
+        set_num(engine.raw, sys::CL_ENGINE_MAX_FILES, max_files)?;
         set_num(engine.raw, sys::CL_ENGINE_MAX_SCANTIME, 120_000)?;
 
         let mut signo: c_uint = 0;

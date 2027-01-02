@@ -26,6 +26,8 @@ mod reports;
 #[cfg(target_os = "linux")]
 mod scheduler;
 #[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
 mod signal;
 
 #[cfg(target_os = "linux")]
@@ -56,6 +58,10 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), String> {
+    // Фоновый скан не должен конкурировать с интерактивными задачами пользователя.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
     let config_path = std::env::var_os("RUSTYCLAM_HELPER_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/rustyclam/helper.json"));
@@ -91,6 +97,15 @@ fn run() -> Result<(), String> {
         engine_tmp_dir,
     ));
     let _scheduler = scheduler::spawn(config.clone(), runtime_dir.clone(), engine.clone());
+    let _scan_service = match service::spawn(config.clone(), runtime_dir.clone(), engine.clone()) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            crate::log::warn(&format!(
+                "helper ipc: не удалось запустить сервис привилегированных проверок: {error}"
+            ));
+            None
+        }
+    };
 
     let mut fanotify_loop_error: Option<String> = None;
     if config.fanotify_enabled {
@@ -222,7 +237,7 @@ fn log_config(config: &HelperConfig, config_path: &Path) {
         .map(|path| path.display().to_string())
         .collect();
     crate::log::info(&format!(
-        "конфиг {}: watch=[{}] exclude=[{}] database={} quarantine={} reports={} interval={}ч scan_on_start={} max_size={}МБ workers={} cache_ttl={}с fanotify={}",
+        "конфиг {}: watch=[{}] exclude=[{}] database={} quarantine={} reports={} interval={}ч scheduled_scan={} scan_on_start={} max_size={}МБ workers={} cache_ttl={}с fanotify={}",
         config_path.display(),
         watch.join(","),
         exclude.join(","),
@@ -230,6 +245,7 @@ fn log_config(config: &HelperConfig, config_path: &Path) {
         config.quarantine_dir.display(),
         config.reports_dir.display(),
         config.scan_interval_hours,
+        config.scheduled_scan_enabled,
         config.scan_on_start,
         config.max_scan_file_size_mb,
         config.worker_threads,

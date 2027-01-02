@@ -19,6 +19,7 @@ rustyclam-core = { path = "../core" }
 rustyclam-protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
+directories.workspace = true
 async-channel = "2.5"
 notify = "9"
 chrono.workspace = true

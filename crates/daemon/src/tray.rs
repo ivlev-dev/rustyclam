@@ -332,19 +332,47 @@ mod linux {
     }
 
     pub fn spawn(socket_path: PathBuf, language: Language, stop: Arc<AtomicBool>) -> Option<()> {
-        let tray = RustyClamTray {
-            socket_path,
-            language,
-            stop,
-        };
         let thread = std::thread::Builder::new()
             .name(String::from("rustyclam-tray"))
             .spawn(move || {
                 use ksni::blocking::TrayMethods;
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tray.spawn()));
-                if let Ok(Ok(handle)) = result {
-                    std::mem::forget(handle);
+                // systemd user unit может стартовать раньше StatusNotifierWatcher/Host
+                // (Plasma панель поднимается позже). assume_sni_available позволяет
+                // сервису трея дождаться хоста, а цикл повторов — D-Bus сессии.
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let tray = RustyClamTray {
+                        socket_path: socket_path.clone(),
+                        language,
+                        stop: stop.clone(),
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tray.assume_sni_available(true).spawn()
+                    }));
+                    match result {
+                        Ok(Ok(handle)) => {
+                            crate::logging::info("tray: StatusNotifierItem зарегистрирован");
+                            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            drop(handle);
+                            return;
+                        }
+                        Ok(Err(error)) => {
+                            crate::logging::warn(format!(
+                                "tray: не удалось запустить трей: {error}; повтор через 3 с"
+                            ));
+                        }
+                        Err(_) => {
+                            crate::logging::warn("tray: паника при запуске трея; повтор через 3 с");
+                        }
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while std::time::Instant::now() < deadline {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
             });
         match thread {

@@ -36,8 +36,8 @@ pub fn build_full_scan_excludes(config: &HelperConfig, runtime_dir: &Path) -> Ve
 pub fn build_full_scan_config(config: &HelperConfig, runtime_dir: &Path) -> ScanConfig {
     ScanConfig {
         max_file_size_mb: config.max_scan_file_size_mb.max(1),
-        max_file_count: 1_000_000,
-        max_recursion: 32,
+        max_file_count: 0,
+        max_recursion: 64,
         scan_archives: true,
         heuristic: true,
         follow_symlinks: false,
@@ -51,6 +51,12 @@ pub fn spawn(
     engine: Arc<EngineProvider>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        if !config.scheduled_scan_enabled {
+            crate::log::info(
+                "плановый полный скан отключён (scheduled_scan_enabled=false); доступен запуск из UI",
+            );
+            return;
+        }
         let interval = Duration::from_secs(u64::from(config.scan_interval_hours) * 3600);
         let mut delay = if config.scan_on_start {
             STARTUP_DELAY
@@ -211,9 +217,9 @@ mod tests {
             );
         }
         let scan = build_full_scan_config(&config, Path::new("/run/rustyclam"));
-        assert_eq!(scan.max_file_size_mb, 100);
-        assert_eq!(scan.max_file_count, 1_000_000);
-        assert_eq!(scan.max_recursion, 32);
+        assert_eq!(scan.max_file_size_mb, 4096);
+        assert_eq!(scan.max_file_count, 0);
+        assert_eq!(scan.max_recursion, 64);
         assert!(scan.scan_archives);
         assert!(scan.heuristic);
         assert!(!scan.follow_symlinks);

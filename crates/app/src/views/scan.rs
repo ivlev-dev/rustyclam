@@ -10,6 +10,16 @@ use gpui::{
     ClickEvent, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, relative,
 };
 use rustyclam_protocol::types::{Detection, Language, ScanReport, ScanStatus};
+use std::path::PathBuf;
+
+struct ScopeCardDef {
+    scope: ScanScope,
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    icon_name: Icon,
+    badge: Option<&'static str>,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn scope_card(
@@ -21,6 +31,7 @@ fn scope_card(
     title: &'static str,
     description: &'static str,
     icon_name: Icon,
+    badge: Option<&'static str>,
     theme: &Theme,
     locked: bool,
 ) -> Stateful<Div> {
@@ -78,14 +89,34 @@ fn scope_card(
                 .gap(px(3.))
                 .flex_1()
                 .min_w(px(0.))
-                .child(
-                    div()
-                        .text_size(px(TEXT_BODY))
-                        .font_weight(FontWeight::MEDIUM)
-                        .line_height(px(20.))
-                        .text_color(theme.text)
-                        .child(title),
-                )
+                .child({
+                    let mut title_row =
+                        div().flex().items_center().gap(px(6.)).min_w(px(0.)).child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(px(20.))
+                                .text_color(theme.text)
+                                .child(title),
+                        );
+                    if let Some(badge) = badge {
+                        title_row = title_row.child(pill(
+                            badge,
+                            if selected {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            },
+                            if selected {
+                                theme.surface_raised
+                            } else {
+                                theme.sunken
+                            },
+                            false,
+                        ));
+                    }
+                    title_row
+                })
                 .child(
                     div()
                         .text_size(px(TEXT_TINY))
@@ -344,6 +375,8 @@ fn render_running(
     let percent = format!("{}%", (fraction * 100.0).round() as i64);
     let scope_label = match app.scan_scope {
         ScanScope::Quick => s.scope_quick,
+        ScanScope::Home => s.scope_home,
+        ScanScope::Full => s.scope_full,
         ScanScope::Custom => s.scope_custom,
     };
     let mut body = div()
@@ -716,6 +749,78 @@ fn targets_block(
                 )
                 .child(div().px(px(16.)).pb(px(12.)).child(list))
         }
+        ScanScope::Home | ScanScope::Full => {
+            let path = if app.scan_scope == ScanScope::Home {
+                app.home_scan_path()
+            } else {
+                PathBuf::from("/")
+            };
+            let note = s.targets_home_note;
+            panel(theme)
+                .overflow_hidden()
+                .child(
+                    div().px(px(16.)).pt(px(12.)).pb(px(8.)).child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(18.))
+                            .text_color(theme.text)
+                            .child(s.targets_title),
+                    ),
+                )
+                .child(
+                    div()
+                        .px(px(16.))
+                        .pb(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon(
+                                    if app.scan_scope == ScanScope::Home {
+                                        Icon::Home
+                                    } else {
+                                        Icon::Monitor
+                                    },
+                                    15.0,
+                                    theme.accent,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TEXT_SMALL))
+                                        .line_height(px(18.))
+                                        .text_color(theme.text)
+                                        .child(compact_path(&path, if compact { 42 } else { 82 })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon(Icon::Info, 14.0, theme.text_muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(TEXT_TINY))
+                                        .line_height(px(16.))
+                                        .text_color(theme.text_muted)
+                                        .child(note),
+                                ),
+                        ),
+                )
+        }
         ScanScope::Custom => {
             let header = div()
                 .flex()
@@ -978,42 +1083,86 @@ pub fn render_scan(
     ));
 
     if !scanning {
-        let scope_block = div()
-            .flex()
-            .gap(px(10.))
-            .when(compact, |this| this.flex_col())
-            .when(!compact, |this| this.flex_row())
-            .child(div().flex_1().min_w(px(0.)).child(scope_card(
-                app,
-                cx,
-                "scan-scope-quick",
-                ScanScope::Quick,
-                app.scan_scope == ScanScope::Quick,
-                s.scope_quick,
-                s.scope_quick_desc,
-                Icon::Scan,
-                theme,
-                locked,
-            )))
-            .child(div().flex_1().min_w(px(0.)).child(scope_card(
-                app,
-                cx,
-                "scan-scope-custom",
-                ScanScope::Custom,
-                app.scan_scope == ScanScope::Custom,
-                s.scope_custom,
-                s.scope_custom_desc,
-                Icon::Folder,
-                theme,
-                locked,
-            )));
+        let helper_badge = app.system.helper_active.then_some(s.scope_helper_badge);
+        let scopes = [
+            ScopeCardDef {
+                scope: ScanScope::Quick,
+                id: "scan-scope-quick",
+                title: s.scope_quick,
+                description: s.scope_quick_desc,
+                icon_name: Icon::Scan,
+                badge: None,
+            },
+            ScopeCardDef {
+                scope: ScanScope::Home,
+                id: "scan-scope-home",
+                title: s.scope_home,
+                description: s.scope_home_desc,
+                icon_name: Icon::Home,
+                badge: helper_badge,
+            },
+            ScopeCardDef {
+                scope: ScanScope::Full,
+                id: "scan-scope-full",
+                title: s.scope_full,
+                description: s.scope_full_desc,
+                icon_name: Icon::Monitor,
+                badge: helper_badge,
+            },
+            ScopeCardDef {
+                scope: ScanScope::Custom,
+                id: "scan-scope-custom",
+                title: s.scope_custom,
+                description: s.scope_custom_desc,
+                icon_name: Icon::Folder,
+                badge: None,
+            },
+        ];
+        let mut scope_block = div().flex().flex_col().gap(px(10.));
+        if compact {
+            for def in scopes {
+                scope_block = scope_block.child(scope_card(
+                    app,
+                    cx,
+                    def.id,
+                    def.scope,
+                    app.scan_scope == def.scope,
+                    def.title,
+                    def.description,
+                    def.icon_name,
+                    def.badge,
+                    theme,
+                    locked,
+                ));
+            }
+        } else {
+            for pair in scopes.chunks(2) {
+                let mut row = div().flex().gap(px(10.));
+                for def in pair {
+                    row = row.child(div().flex_1().min_w(px(0.)).child(scope_card(
+                        app,
+                        cx,
+                        def.id,
+                        def.scope,
+                        app.scan_scope == def.scope,
+                        def.title,
+                        def.description,
+                        def.icon_name,
+                        def.badge,
+                        theme,
+                        locked,
+                    )));
+                }
+                scope_block = scope_block.child(row);
+            }
+        }
         page = page.child(scope_block);
 
         page = page.child(targets_block(app, theme, s, layout, cx));
 
         let can_start = app.engine_ready()
             && match app.scan_scope {
-                ScanScope::Quick => true,
+                ScanScope::Quick | ScanScope::Home | ScanScope::Full => true,
                 ScanScope::Custom => !app.custom_paths.is_empty(),
             }
             && !app.is_updating();
@@ -1049,6 +1198,45 @@ pub fn render_scan(
             );
         }
         page = page.child(actions);
+        if matches!(app.scan_scope, ScanScope::Home | ScanScope::Full) {
+            let helper_active = app.system.helper_active;
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(
+                        if helper_active {
+                            Icon::ShieldCheck
+                        } else {
+                            Icon::Alert
+                        },
+                        15.0,
+                        if helper_active {
+                            theme.accent
+                        } else {
+                            theme.warning
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(TEXT_TINY))
+                            .line_height(px(16.))
+                            .text_color(if helper_active {
+                                theme.text_muted
+                            } else {
+                                theme.warning
+                            })
+                            .child(if helper_active {
+                                s.privileged_scan_hint
+                            } else {
+                                s.privileged_scan_unavailable_hint
+                            }),
+                    ),
+            );
+        }
 
         if let Some(notice) = engine_notice(app, cx, theme, s) {
             page = page.child(notice);

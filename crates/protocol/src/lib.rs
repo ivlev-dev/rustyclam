@@ -1,4 +1,5 @@
 pub mod client;
+pub mod helper;
 pub mod ipc;
 pub mod notifications;
 pub mod path_serde;

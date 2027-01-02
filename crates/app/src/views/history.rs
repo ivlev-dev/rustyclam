@@ -32,10 +32,13 @@ fn scope_visual(
     s: &Strings,
 ) -> (&'static str, String) {
     let is_quick = report.targets == quick_targets;
+    let home = crate::picker::home_dir();
     if report.targets.len() == 1 && report.targets[0] == std::path::Path::new("/") {
         (s.history_scope_system, String::new())
     } else if is_quick {
         (s.history_scope_quick, String::new())
+    } else if report.targets.len() == 1 && report.targets[0] == home {
+        (s.history_scope_home, String::new())
     } else {
         let first = report
             .targets

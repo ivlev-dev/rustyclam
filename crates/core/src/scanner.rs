@@ -88,15 +88,16 @@ fn collect_files_detailed(
     cancel: Option<&AtomicBool>,
 ) -> CollectionResult {
     let max_bytes = config.max_file_size_mb.saturating_mul(1024 * 1024);
-    let max_count = usize::try_from(config.max_file_count).unwrap_or(usize::MAX);
+    let max_count = if config.max_file_count == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(config.max_file_count).unwrap_or(usize::MAX)
+    };
     let mut result = CollectionResult {
         files: Vec::new(),
         errors: 0,
         truncated: false,
     };
-    if max_count == 0 {
-        return result;
-    }
     let mut seen: HashSet<PathBuf> = HashSet::new();
     'targets: for target in targets {
         if is_cancelled(cancel) {
@@ -773,7 +774,7 @@ mod tests {
             max_file_count: 0,
             ..ScanConfig::default()
         };
-        assert!(collect_files(std::slice::from_ref(&dir), &zero).is_empty());
+        assert_eq!(collect_files(std::slice::from_ref(&dir), &zero).len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -86,8 +86,16 @@ pub struct Strings {
     pub scan_subtitle: &'static str,
     pub scope_quick: &'static str,
     pub scope_quick_desc: &'static str,
+    pub scope_home: &'static str,
+    pub scope_home_desc: &'static str,
+    pub scope_full: &'static str,
+    pub scope_full_desc: &'static str,
     pub scope_custom: &'static str,
     pub scope_custom_desc: &'static str,
+    pub scope_helper_badge: &'static str,
+    pub privileged_scan_hint: &'static str,
+    pub privileged_scan_unavailable_hint: &'static str,
+    pub targets_home_note: &'static str,
     pub targets_title: &'static str,
     pub targets_empty: &'static str,
     pub add_folder: &'static str,
@@ -160,6 +168,7 @@ pub struct Strings {
     pub status_cancelled: &'static str,
     pub status_failed: &'static str,
     pub history_scope_quick: &'static str,
+    pub history_scope_home: &'static str,
     pub history_scope_custom: &'static str,
     pub history_scope_system: &'static str,
     pub clear_history: &'static str,
@@ -285,7 +294,7 @@ static RU: Strings = Strings {
     overview_subtitle_engine_error: "Не удалось загрузить базы сигнатур. Проверьте каталог баз или обновите базы.",
     overview_subtitle_failed: "Последняя проверка завершилась с ошибкой. Запустите её снова.",
     scan_now: "Проверить компьютер",
-    quick_scan_hint: "Быстрая проверка: Загрузки, Документы, Рабочий стол и временные файлы",
+    quick_scan_hint: "Быстрая проверка: Загрузки, Документы, Рабочий стол, Музыка, Видео, Изображения и временные файлы",
     ring_engine: "Движок",
     ring_last_scan: "Последняя проверка",
     ring_quarantine: "Карантин",
@@ -323,11 +332,19 @@ static RU: Strings = Strings {
     event_restored: "Файл восстановлен: {name}",
     event_deleted: "Файл удалён из карантина: {name}",
     scan_title: "Проверка",
-    scan_subtitle: "Выберите, что проверить. Быстрая проверка охватывает папки пользователя и временные файлы.",
+    scan_subtitle: "Выберите, что проверить: быстрая проверка папок пользователя, вся домашняя папка со скрытыми файлами, полная проверка системы или свои пути.",
     scope_quick: "Быстрая проверка",
-    scope_quick_desc: "Загрузки, Документы, Рабочий стол и временные файлы",
+    scope_quick_desc: "Загрузки, Документы, Рабочий стол, Музыка, Видео, Изображения и временные файлы",
+    scope_home: "Домашняя папка",
+    scope_home_desc: "Весь домашний каталог, включая скрытые файлы и папки",
+    scope_full: "Полная проверка",
+    scope_full_desc: "Все файлы системы от корня /, включая скрытые",
     scope_custom: "Свои пути",
     scope_custom_desc: "Отдельные файлы и папки на выбор",
+    scope_helper_badge: "root-помощник",
+    privileged_scan_hint: "Проверка выполняется привилегированным помощником (root) — доступны все файлы.",
+    privileged_scan_unavailable_hint: "Помощник не активен: проверка идёт от пользователя, часть файлов может быть недоступна.",
+    targets_home_note: "Скрытые файлы и папки (.config, .cache и другие) включаются в проверку.",
     targets_title: "Область проверки",
     targets_empty: "Пути не выбраны. Добавьте папку или файл.",
     add_folder: "Добавить папку",
@@ -400,6 +417,7 @@ static RU: Strings = Strings {
     status_cancelled: "Отменено",
     status_failed: "Ошибка",
     history_scope_quick: "Быстрая проверка",
+    history_scope_home: "Домашняя папка",
     history_scope_custom: "Свои пути",
     history_scope_system: "Системная проверка",
     clear_history: "Очистить историю",
@@ -525,7 +543,7 @@ static EN: Strings = Strings {
     overview_subtitle_engine_error: "Could not load signature databases. Check the database directory or update the databases.",
     overview_subtitle_failed: "The last scan failed. Run it again.",
     scan_now: "Scan computer",
-    quick_scan_hint: "Quick scan: Downloads, Documents, Desktop and temporary files",
+    quick_scan_hint: "Quick scan: Downloads, Documents, Desktop, Music, Videos, Pictures and temporary files",
     ring_engine: "Engine",
     ring_last_scan: "Last scan",
     ring_quarantine: "Quarantine",
@@ -563,11 +581,19 @@ static EN: Strings = Strings {
     event_restored: "File restored: {name}",
     event_deleted: "File removed from quarantine: {name}",
     scan_title: "Scan",
-    scan_subtitle: "Choose what to scan. A quick scan covers user folders and temporary files.",
+    scan_subtitle: "Choose what to scan: user folders, the whole home folder with hidden files, a full system scan, or custom paths.",
     scope_quick: "Quick scan",
-    scope_quick_desc: "Downloads, Documents, Desktop and temporary files",
+    scope_quick_desc: "Downloads, Documents, Desktop, Music, Videos, Pictures and temporary files",
+    scope_home: "Home folder",
+    scope_home_desc: "The entire home directory, including hidden files and folders",
+    scope_full: "Full scan",
+    scope_full_desc: "Every file on the system from /, including hidden files",
     scope_custom: "Custom paths",
     scope_custom_desc: "Pick specific files and folders",
+    scope_helper_badge: "root helper",
+    privileged_scan_hint: "Scan runs through the privileged helper (root), so all files are accessible.",
+    privileged_scan_unavailable_hint: "Helper is not active: the scan runs as your user and some files may be inaccessible.",
+    targets_home_note: "Hidden files and folders (.config, .cache and others) are included in the scan.",
     targets_title: "Scan targets",
     targets_empty: "No paths selected. Add a folder or a file.",
     add_folder: "Add folder",
@@ -640,6 +666,7 @@ static EN: Strings = Strings {
     status_cancelled: "Cancelled",
     status_failed: "Failed",
     history_scope_quick: "Quick scan",
+    history_scope_home: "Home folder",
     history_scope_custom: "Custom paths",
     history_scope_system: "System scan",
     clear_history: "Clear history",
@@ -664,7 +691,7 @@ static EN: Strings = Strings {
     status_disabled: "Off",
     section_realtime: "Real-time protection",
     toggle_realtime_label: "Scan new and changed files",
-    toggle_realtime_hint: "The daemon automatically scans Downloads, Documents and Desktop.",
+    toggle_realtime_hint: "The daemon automatically scans user folders: Downloads, Documents, Music, Videos, Pictures and others.",
     toggle_autostart_label: "Start at login",
     toggle_autostart_hint: "Real-time protection runs without keeping the window open.",
     event_type_realtime: "Real-time protection",
@@ -687,7 +714,7 @@ static EN: Strings = Strings {
     realtime_threads_label: "Real-time protection threads",
     realtime_threads_hint: "How many files are scanned in parallel when new files appear.",
     max_size_label: "Maximum file size, MB",
-    max_size_hint: "Files larger than this limit are skipped.",
+    max_size_hint: "Files larger than this limit are skipped. Maximum is 4096 MB (4 GB).",
     excludes_label: "Excluded paths",
     excludes_empty: "No exclusions.",
     add_exclude: "Add folder",
@@ -862,8 +889,19 @@ mod tests {
             $m!($ru.scan_subtitle, $en.scan_subtitle);
             $m!($ru.scope_quick, $en.scope_quick);
             $m!($ru.scope_quick_desc, $en.scope_quick_desc);
+            $m!($ru.scope_home, $en.scope_home);
+            $m!($ru.scope_home_desc, $en.scope_home_desc);
+            $m!($ru.scope_full, $en.scope_full);
+            $m!($ru.scope_full_desc, $en.scope_full_desc);
             $m!($ru.scope_custom, $en.scope_custom);
             $m!($ru.scope_custom_desc, $en.scope_custom_desc);
+            $m!($ru.scope_helper_badge, $en.scope_helper_badge);
+            $m!($ru.privileged_scan_hint, $en.privileged_scan_hint);
+            $m!(
+                $ru.privileged_scan_unavailable_hint,
+                $en.privileged_scan_unavailable_hint
+            );
+            $m!($ru.targets_home_note, $en.targets_home_note);
             $m!($ru.targets_title, $en.targets_title);
             $m!($ru.targets_empty, $en.targets_empty);
             $m!($ru.add_folder, $en.add_folder);
@@ -948,6 +986,7 @@ mod tests {
             $m!($ru.status_cancelled, $en.status_cancelled);
             $m!($ru.status_failed, $en.status_failed);
             $m!($ru.history_scope_quick, $en.history_scope_quick);
+            $m!($ru.history_scope_home, $en.history_scope_home);
             $m!($ru.history_scope_custom, $en.history_scope_custom);
             $m!($ru.history_scope_system, $en.history_scope_system);
             $m!($ru.clear_history, $en.clear_history);

@@ -105,6 +105,8 @@ pub enum EngineState {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScanScope {
     Quick,
+    Home,
+    Full,
     Custom,
 }
 
@@ -867,6 +869,8 @@ impl RustyClamApp {
         }
         let targets = match self.scan_scope {
             ScanScope::Quick => self.quick_scan_targets.clone(),
+            ScanScope::Home => vec![home_dir()],
+            ScanScope::Full => vec![PathBuf::from("/")],
             ScanScope::Custom => self.custom_paths.clone(),
         };
         if targets.is_empty() {
@@ -878,6 +882,8 @@ impl RustyClamApp {
         let mut config = ScanConfig::from(&self.settings.scan);
         if self.scan_scope == ScanScope::Quick {
             config = config.with_quick_scan_excludes();
+        } else if self.scan_scope == ScanScope::Full {
+            config = config.with_full_scan_excludes();
         }
         self.current_scan_id = Some(id.clone());
         self.scan_cancelling = false;
@@ -1624,7 +1630,7 @@ impl RustyClamApp {
     }
 
     pub fn adjust_max_file_size(&mut self, direction: i32, cx: &mut Context<Self>) {
-        const PRESETS: [u64; 7] = [10, 25, 50, 100, 250, 500, 1000];
+        const PRESETS: [u64; 9] = [10, 25, 50, 100, 250, 500, 1000, 2048, 4096];
         self.mutate_settings(cx, |settings| {
             let current = settings.scan.max_file_size_mb;
             let index = PRESETS
@@ -1809,6 +1815,10 @@ impl RustyClamApp {
 
     pub fn quick_scan_paths(&self) -> Vec<PathBuf> {
         self.quick_scan_targets.clone()
+    }
+
+    pub fn home_scan_path(&self) -> PathBuf {
+        home_dir()
     }
 }
 

@@ -108,29 +108,57 @@ pub fn database_path_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-fn user_scan_dirs() -> Vec<PathBuf> {
-    let Some(dirs) = directories::UserDirs::new() else {
-        return vec![std::env::temp_dir()];
-    };
-    let home = dirs.home_dir();
-    let candidates = [
-        dirs.download_dir().map(Path::to_path_buf),
-        dirs.document_dir().map(Path::to_path_buf),
-        dirs.desktop_dir().map(Path::to_path_buf),
-        Some(home.join("Downloads")),
-        Some(home.join("Documents")),
-        Some(home.join("Desktop")),
-        Some(home.join("Загрузки")),
-        Some(home.join("Документы")),
-        Some(home.join("Рабочий стол")),
-    ];
+fn dedup_existing_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut targets: Vec<PathBuf> = Vec::new();
-    for candidate in candidates.into_iter().flatten() {
+    for candidate in candidates {
         if candidate.is_dir() && !targets.iter().any(|existing| existing == &candidate) {
             targets.push(candidate);
         }
     }
     targets
+}
+
+fn user_scan_dirs() -> Vec<PathBuf> {
+    let Some(dirs) = directories::UserDirs::new() else {
+        return vec![std::env::temp_dir()];
+    };
+    let home = dirs.home_dir();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |path: Option<PathBuf>| {
+        if let Some(path) = path {
+            candidates.push(path);
+        }
+    };
+    push(dirs.download_dir().map(Path::to_path_buf));
+    push(dirs.document_dir().map(Path::to_path_buf));
+    push(dirs.desktop_dir().map(Path::to_path_buf));
+    push(dirs.audio_dir().map(Path::to_path_buf));
+    push(dirs.video_dir().map(Path::to_path_buf));
+    push(dirs.picture_dir().map(Path::to_path_buf));
+    push(dirs.public_dir().map(Path::to_path_buf));
+    push(dirs.template_dir().map(Path::to_path_buf));
+    for name in [
+        "Downloads",
+        "Documents",
+        "Desktop",
+        "Music",
+        "Videos",
+        "Pictures",
+        "Public",
+        "Templates",
+        "Загрузки",
+        "Документы",
+        "Рабочий стол",
+        "Музыка",
+        "Видео",
+        "Изображения",
+        "Картинки",
+        "Общедоступные",
+        "Шаблоны",
+    ] {
+        candidates.push(home.join(name));
+    }
+    dedup_existing_dirs(candidates)
 }
 
 pub fn quick_scan_targets() -> Vec<PathBuf> {
@@ -178,6 +206,25 @@ pub fn realtime_watch_targets() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedup_existing_dirs_keeps_existing_unique_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyclam-paths-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let music = dir.join("Music");
+        std::fs::create_dir_all(&music).unwrap();
+        let targets = dedup_existing_dirs(vec![
+            music.clone(),
+            music.clone(),
+            dir.join("missing"),
+            dir.clone(),
+        ]);
+        assert_eq!(targets, vec![music, dir.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn with_root_places_files_under_root() {

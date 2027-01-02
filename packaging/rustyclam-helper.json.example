@@ -19,8 +19,9 @@
   "quarantine_dir": "/var/lib/rustyclam/quarantine",
   "reports_dir": "/var/lib/rustyclam/reports",
   "scan_interval_hours": 24,
-  "scan_on_start": true,
-  "max_scan_file_size_mb": 100,
+  "scheduled_scan_enabled": false,
+  "scan_on_start": false,
+  "max_scan_file_size_mb": 4096,
   "worker_threads": 2,
   "clean_cache_ttl_secs": 600,
   "fanotify_enabled": true

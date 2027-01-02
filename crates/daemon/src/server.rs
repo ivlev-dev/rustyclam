@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::protocol::ScanStatus;
 use crate::protocol::{
     ActiveScanInfo, AppSettings, DaemonConfig, EngineStatusWire, RealtimeEvent, Request,
     ScanReport, ServerMessage, SystemStatus, Verdict,
@@ -10,6 +12,10 @@ use rustyclam_core::{
     AppPaths, ClamEngine, DesktopNotifier, HistoryStore, Language, Notifier, Quarantine,
     ScanConfig, ScanEvent, SettingsStore, default_database_path, max_threads,
     realtime_watch_targets, scan_with_engine_parallel, update_databases,
+};
+#[cfg(unix)]
+use rustyclam_protocol::helper::{
+    HELPER_SOCKET_DEFAULT, HelperMessage, HelperRequest, PrivilegedScanScope,
 };
 use rustyclam_protocol::ipc::{Listener, Stream};
 use std::collections::HashMap;
@@ -877,6 +883,295 @@ fn handle_scan(
     let _ = send_message(writer, &ServerMessage::Ack);
 }
 
+fn handle_scan_event(
+    state: &Arc<SharedState>,
+    id: &str,
+    event: ScanEvent,
+    last_progress: &mut Instant,
+) -> bool {
+    match &event {
+        ScanEvent::Preparing { targets } => {
+            update_active_scan(state, id, |info| {
+                info.targets = targets.clone();
+                info.total_files = None;
+                info.done = 0;
+                info.bytes = 0;
+                info.current = PathBuf::new();
+                info.detections.clear();
+                info.errors = 0;
+            });
+        }
+        ScanEvent::Started {
+            total_files,
+            targets,
+        } => {
+            update_active_scan(state, id, |info| {
+                info.targets = targets.clone();
+                info.total_files = Some(*total_files);
+            });
+        }
+        ScanEvent::Progress {
+            done,
+            total,
+            current,
+            bytes,
+        } => {
+            update_active_scan(state, id, |info| {
+                info.total_files = Some(*total);
+                info.done = *done;
+                info.bytes = *bytes;
+                info.current = current.clone();
+            });
+        }
+        ScanEvent::Detected { detection } => {
+            update_active_scan(state, id, |info| {
+                if !info.detections.iter().any(|existing| {
+                    existing.path == detection.path && existing.signature == detection.signature
+                }) {
+                    info.detections.push(detection.clone());
+                }
+            });
+        }
+        ScanEvent::Warning { path, message } => {
+            match path {
+                Some(path) => crate::logging::warn(format!(
+                    "scan {} warning: {}: {message}",
+                    id,
+                    path.display()
+                )),
+                None => {
+                    crate::logging::warn(format!("scan {id} warning: {message}"));
+                }
+            }
+            update_active_scan(state, id, |info| {
+                info.errors = info.errors.saturating_add(1);
+            });
+        }
+        ScanEvent::Finished { .. } => {}
+    }
+    if let ScanEvent::Finished { report } = &event {
+        let store = HistoryStore::new(state.paths.history_file());
+        if let Err(error) = store.append(report) {
+            crate::logging::error(format!(
+                "history append failed for scan {}: {error}",
+                report.id
+            ));
+        }
+        crate::logging::info(format!(
+            "scan finished: id={} status={:?} files={} errors={} detections={}",
+            report.id,
+            report.status,
+            report.files_scanned,
+            report.errors,
+            report.detections.len()
+        ));
+        remove_active_scan(state, id);
+        broadcast(state, ServerMessage::Scan { event });
+        return true;
+    }
+    if matches!(event, ScanEvent::Progress { .. }) {
+        if last_progress.elapsed() < Duration::from_millis(100) {
+            return false;
+        }
+        *last_progress = Instant::now();
+    }
+    broadcast(state, ServerMessage::Scan { event });
+    false
+}
+
+#[cfg(unix)]
+fn helper_scan_scope(targets: &[PathBuf]) -> Option<PrivilegedScanScope> {
+    if targets.len() != 1 {
+        return None;
+    }
+    let target = &targets[0];
+    if target == Path::new("/") {
+        return Some(PrivilegedScanScope::System);
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))?;
+    (target == &home).then_some(PrivilegedScanScope::Home)
+}
+
+#[cfg(unix)]
+fn helper_socket_path() -> PathBuf {
+    std::env::var_os("RUSTYCLAM_HELPER_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(HELPER_SOCKET_DEFAULT))
+}
+
+#[cfg(unix)]
+fn send_helper_cancel(socket: &Path, id: &str) {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let request = HelperRequest::Cancel { id: id.to_string() };
+    if let Ok(mut payload) = serde_json::to_vec(&request) {
+        payload.push(b'\n');
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+        let mut line = String::new();
+        let _ = BufReader::new(stream).read_line(&mut line);
+    }
+}
+
+#[cfg(unix)]
+enum HelperScanOutcome {
+    Finished,
+    Fallback(String),
+    Failed(String),
+}
+
+#[cfg(unix)]
+fn run_helper_scan(
+    state: &Arc<SharedState>,
+    id: &str,
+    scope: PrivilegedScanScope,
+    config: &ScanConfig,
+    cancel: &AtomicBool,
+    last_progress: &mut Instant,
+) -> HelperScanOutcome {
+    let socket = helper_socket_path();
+    let mut stream = match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(error) => return HelperScanOutcome::Fallback(error.to_string()),
+    };
+    if let Err(error) = stream.set_read_timeout(Some(Duration::from_millis(200))) {
+        return HelperScanOutcome::Fallback(error.to_string());
+    }
+    let request = HelperRequest::Scan {
+        id: id.to_string(),
+        scope,
+        exclude_paths: config.exclude_paths.clone(),
+        max_file_size_mb: config.max_file_size_mb,
+        scan_archives: config.scan_archives,
+        heuristic: config.heuristic,
+        follow_symlinks: config.follow_symlinks,
+    };
+    let mut payload = match serde_json::to_vec(&request) {
+        Ok(payload) => payload,
+        Err(error) => return HelperScanOutcome::Fallback(error.to_string()),
+    };
+    payload.push(b'\n');
+    if let Err(error) = stream.write_all(&payload).and_then(|()| stream.flush()) {
+        return HelperScanOutcome::Fallback(error.to_string());
+    }
+    let reader_stream = match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(error) => return HelperScanOutcome::Fallback(error.to_string()),
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut acknowledged = false;
+    let mut last_cancel_attempt: Option<Instant> = None;
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            && last_cancel_attempt.is_none_or(|attempt| attempt.elapsed() >= Duration::from_secs(1))
+        {
+            last_cancel_attempt = Some(Instant::now());
+            send_helper_cancel(&socket, id);
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                return if acknowledged {
+                    HelperScanOutcome::Failed(String::from("помощник неожиданно закрыл соединение"))
+                } else {
+                    HelperScanOutcome::Fallback(String::from(
+                        "помощник закрыл соединение до начала скана",
+                    ))
+                };
+            }
+            Ok(_) => {
+                let message: HelperMessage = match serde_json::from_str(&line) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        return if acknowledged {
+                            HelperScanOutcome::Failed(format!(
+                                "некорректный ответ помощника: {error}"
+                            ))
+                        } else {
+                            HelperScanOutcome::Fallback(format!(
+                                "некорректный ответ помощника: {error}"
+                            ))
+                        };
+                    }
+                };
+                match message {
+                    HelperMessage::Ack => acknowledged = true,
+                    HelperMessage::Pong => {}
+                    HelperMessage::Error { message } => {
+                        return if acknowledged {
+                            HelperScanOutcome::Failed(message)
+                        } else {
+                            HelperScanOutcome::Fallback(message)
+                        };
+                    }
+                    HelperMessage::Event { event } => {
+                        acknowledged = true;
+                        let finished = handle_scan_event(state, id, event, last_progress);
+                        if finished {
+                            return HelperScanOutcome::Finished;
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return if acknowledged {
+                    HelperScanOutcome::Failed(error.to_string())
+                } else {
+                    HelperScanOutcome::Fallback(error.to_string())
+                };
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn emit_failed_scan(
+    state: &Arc<SharedState>,
+    id: &str,
+    targets: &[PathBuf],
+    message: String,
+    last_progress: &mut Instant,
+) {
+    let now = Utc::now();
+    handle_scan_event(
+        state,
+        id,
+        ScanEvent::Warning {
+            path: None,
+            message: message.clone(),
+        },
+        last_progress,
+    );
+    let report = ScanReport {
+        id: id.to_string(),
+        started_at: now,
+        finished_at: now,
+        duration_ms: 0,
+        targets: targets.to_vec(),
+        files_scanned: 0,
+        bytes_scanned: 0,
+        detections: Vec::new(),
+        errors: 1,
+        status: ScanStatus::Failed,
+        engine_version: String::new(),
+        database_version: String::new(),
+        signatures: 0,
+    };
+    handle_scan_event(state, id, ScanEvent::Finished { report }, last_progress);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scan(
     state: Arc<SharedState>,
@@ -894,94 +1189,24 @@ fn run_scan(
     let mut last_progress = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    scan_with_engine_parallel(&engine, &targets, &config, &cancel, workers, &mut |event| {
-        match &event {
-            ScanEvent::Preparing { targets } => {
-                update_active_scan(&state, &id, |info| {
-                    info.targets = targets.clone();
-                    info.total_files = None;
-                    info.done = 0;
-                    info.bytes = 0;
-                    info.current = PathBuf::new();
-                    info.detections.clear();
-                    info.errors = 0;
-                });
-            }
-            ScanEvent::Started {
-                total_files,
-                targets,
-            } => {
-                update_active_scan(&state, &id, |info| {
-                    info.targets = targets.clone();
-                    info.total_files = Some(*total_files);
-                });
-            }
-            ScanEvent::Progress {
-                done,
-                total,
-                current,
-                bytes,
-            } => {
-                update_active_scan(&state, &id, |info| {
-                    info.total_files = Some(*total);
-                    info.done = *done;
-                    info.bytes = *bytes;
-                    info.current = current.clone();
-                });
-            }
-            ScanEvent::Detected { detection } => {
-                update_active_scan(&state, &id, |info| {
-                    if !info.detections.iter().any(|existing| {
-                        existing.path == detection.path && existing.signature == detection.signature
-                    }) {
-                        info.detections.push(detection.clone());
-                    }
-                });
-            }
-            ScanEvent::Warning { path, message } => {
-                match path {
-                    Some(path) => crate::logging::warn(format!(
-                        "scan {} warning: {}: {message}",
-                        id,
-                        path.display()
-                    )),
-                    None => {
-                        crate::logging::warn(format!("scan {id} warning: {message}"));
-                    }
-                }
-                update_active_scan(&state, &id, |info| {
-                    info.errors = info.errors.saturating_add(1);
-                });
-            }
-            ScanEvent::Finished { .. } => {}
-        }
-        if let ScanEvent::Finished { report } = &event {
-            let store = HistoryStore::new(state.paths.history_file());
-            if let Err(error) = store.append(report) {
-                crate::logging::error(format!(
-                    "history append failed for scan {}: {error}",
-                    report.id
+    #[cfg(unix)]
+    if let Some(scope) = helper_scan_scope(&targets) {
+        match run_helper_scan(&state, &id, scope, &config, &cancel, &mut last_progress) {
+            HelperScanOutcome::Finished => return,
+            HelperScanOutcome::Fallback(reason) => {
+                crate::logging::warn(format!(
+                    "privileged scan via helper unavailable ({reason}); falling back to daemon scan"
                 ));
             }
-            crate::logging::info(format!(
-                "scan finished: id={} status={:?} files={} errors={} detections={}",
-                report.id,
-                report.status,
-                report.files_scanned,
-                report.errors,
-                report.detections.len()
-            ));
-            remove_active_scan(&state, &id);
-            broadcast(&state, ServerMessage::Scan { event });
-            return;
-        }
-        if matches!(event, ScanEvent::Progress { .. }) {
-            if last_progress.elapsed() < Duration::from_millis(100) {
+            HelperScanOutcome::Failed(message) => {
+                crate::logging::error(format!("privileged scan via helper failed: {message}"));
+                emit_failed_scan(&state, &id, &targets, message, &mut last_progress);
                 return;
             }
-            last_progress = Instant::now();
         }
-        broadcast(&state, ServerMessage::Scan { event });
+    }
+    scan_with_engine_parallel(&engine, &targets, &config, &cancel, workers, &mut |event| {
+        handle_scan_event(&state, &id, event, &mut last_progress);
     });
 }
 
@@ -1703,6 +1928,147 @@ mod tests {
             update_interval_hours: 24,
             notifications: true,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_scan_is_proxied_through_privileged_helper() {
+        use rustyclam_protocol::helper::{HelperMessage, HelperRequest, PrivilegedScanScope};
+        use std::os::unix::net::UnixListener;
+
+        let root = temp_root("helper-proxy");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let helper_socket = root.join("helper.sock");
+        let listener = UnixListener::bind(&helper_socket).unwrap();
+        let seen: Arc<Mutex<Option<HelperRequest>>> = Arc::new(Mutex::new(None));
+        let seen_thread = seen.clone();
+        let helper_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: HelperRequest = serde_json::from_str(&line).unwrap();
+            *seen_thread.lock().unwrap() = Some(request.clone());
+            assert!(matches!(
+                request,
+                HelperRequest::Scan {
+                    scope: PrivilegedScanScope::System,
+                    ..
+                }
+            ));
+            let mut send = |message: &HelperMessage| {
+                let mut payload = serde_json::to_vec(message).unwrap();
+                payload.push(b'\n');
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+            };
+            send(&HelperMessage::Ack);
+            let now = Utc::now();
+            let report = ScanReport {
+                id: String::from("helper-report"),
+                started_at: now,
+                finished_at: now,
+                duration_ms: 1,
+                targets: vec![PathBuf::from("/")],
+                files_scanned: 7,
+                bytes_scanned: 70,
+                detections: Vec::new(),
+                errors: 0,
+                status: ScanStatus::Clean,
+                engine_version: String::from("test"),
+                database_version: String::from("test"),
+                signatures: 1,
+            };
+            send(&HelperMessage::Event {
+                event: ScanEvent::Preparing {
+                    targets: vec![PathBuf::from("/")],
+                },
+            });
+            send(&HelperMessage::Event {
+                event: ScanEvent::Started {
+                    total_files: 7,
+                    targets: vec![PathBuf::from("/")],
+                },
+            });
+            send(&HelperMessage::Event {
+                event: ScanEvent::Finished { report },
+            });
+        });
+
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![],
+            notify: false,
+        })
+        .unwrap();
+        let env_lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::set("RUSTYCLAM_HELPER_SOCKET", &helper_socket);
+        let (_subscription, mut reader) = connect_subscribed(&socket);
+        wait_ready(&mut reader);
+        let config = ScanConfig::default().with_full_scan_excludes();
+        let mut scan_stream = crate::client::connect(&socket).unwrap();
+        scan_stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        crate::client::send_request(
+            &mut scan_stream,
+            &Request::Scan {
+                id: String::from("scan-helper"),
+                targets: vec![PathBuf::from("/")],
+                config,
+            },
+        )
+        .unwrap();
+        let mut scan_reader = BufReader::new(scan_stream);
+        let ack = crate::client::read_message(&mut scan_reader)
+            .unwrap()
+            .expect("daemon should acknowledge scan");
+        assert!(
+            matches!(ack, ServerMessage::Ack),
+            "expected Ack, got {ack:?}"
+        );
+        drop(scan_reader);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let finished = read_until(&mut reader, deadline, |message| match message {
+            ServerMessage::Scan {
+                event: ScanEvent::Finished { report },
+            } => report.id == "helper-report",
+            _ => false,
+        });
+        match finished {
+            ServerMessage::Scan {
+                event: ScanEvent::Finished { report },
+            } => {
+                assert_eq!(report.files_scanned, 7);
+                assert_eq!(report.status, ScanStatus::Clean);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        helper_thread.join().unwrap();
+        let request = seen.lock().unwrap().clone().unwrap();
+        match request {
+            HelperRequest::Scan {
+                exclude_paths,
+                max_file_size_mb,
+                ..
+            } => {
+                assert!(exclude_paths.contains(&PathBuf::from("/proc")));
+                assert_eq!(max_file_size_mb, 100);
+            }
+            other => panic!("unexpected helper request: {other:?}"),
+        }
+        drop(_env);
+        drop(env_lock);
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct HelperConfig {
     pub quarantine_dir: PathBuf,
     pub reports_dir: PathBuf,
     pub scan_interval_hours: u32,
+    /// Разрешает плановый полный скан в фоне. По умолчанию выключен:
+    /// полная проверка запускается по запросу из UI через helper.sock.
+    pub scheduled_scan_enabled: bool,
     pub scan_on_start: bool,
     pub max_scan_file_size_mb: u64,
     pub worker_threads: u32,
@@ -42,8 +45,9 @@ impl Default for HelperConfig {
             quarantine_dir: PathBuf::from("/var/lib/rustyclam/quarantine"),
             reports_dir: PathBuf::from("/var/lib/rustyclam/reports"),
             scan_interval_hours: 24,
-            scan_on_start: true,
-            max_scan_file_size_mb: 100,
+            scheduled_scan_enabled: false,
+            scan_on_start: false,
+            max_scan_file_size_mb: 4096,
             worker_threads: 2,
             clean_cache_ttl_secs: 600,
             fanotify_enabled: true,
@@ -330,8 +334,9 @@ mod tests {
         assert!(config.exclude_paths.contains(&PathBuf::from("/sys")));
         assert!(config.exclude_paths.contains(&PathBuf::from("/run")));
         assert_eq!(config.scan_interval_hours, 24);
-        assert!(config.scan_on_start);
-        assert_eq!(config.max_scan_file_size_mb, 100);
+        assert!(!config.scheduled_scan_enabled);
+        assert!(!config.scan_on_start);
+        assert_eq!(config.max_scan_file_size_mb, 4096);
         assert_eq!(config.worker_threads, 2);
         assert_eq!(config.clean_cache_ttl_secs, 600);
         assert!(config.fanotify_enabled);
@@ -367,7 +372,7 @@ mod tests {
         assert_eq!(config.scan_interval_hours, 168);
         assert_eq!(config.worker_threads, 1);
         assert!(!config.fanotify_enabled);
-        assert_eq!(config.max_scan_file_size_mb, 100);
+        assert_eq!(config.max_scan_file_size_mb, 4096);
 
         let low =
             HelperConfig::from_json(&path, r#"{"scan_interval_hours":0,"worker_threads":99}"#)
@@ -386,6 +391,7 @@ mod tests {
             quarantine_dir: PathBuf::from("/opt/quarantine"),
             reports_dir: PathBuf::from("/opt/reports"),
             scan_interval_hours: 6,
+            scheduled_scan_enabled: true,
             scan_on_start: false,
             max_scan_file_size_mb: 42,
             worker_threads: 4,

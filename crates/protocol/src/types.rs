@@ -60,6 +60,11 @@ pub const QUICK_SCAN_EXCLUDE_PREFIXES: [&str; 3] = [
     "/tmp/clamav-",
 ];
 
+/// Служебные каталоги, которые всегда исключаются при полной проверке
+/// системы (псевдофайловые системы и внутренние данные RustyClam).
+pub const FULL_SCAN_EXCLUDE_PATHS: [&str; 5] =
+    ["/proc", "/sys", "/dev", "/run", "/var/lib/rustyclam"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanConfig {
     pub max_file_size_mb: u64,
@@ -76,7 +81,8 @@ impl Default for ScanConfig {
     fn default() -> Self {
         ScanConfig {
             max_file_size_mb: 100,
-            max_file_count: 10_000,
+            // 0 — без ограничения количества файлов (полная проверка).
+            max_file_count: 0,
             max_recursion: 16,
             scan_archives: true,
             heuristic: true,
@@ -90,7 +96,11 @@ impl ScanConfig {
     pub fn sanitized(&self) -> Self {
         ScanConfig {
             max_file_size_mb: self.max_file_size_mb.clamp(1, 4096),
-            max_file_count: self.max_file_count.clamp(1, 1_000_000),
+            max_file_count: if self.max_file_count == 0 {
+                0
+            } else {
+                self.max_file_count.clamp(1, 100_000_000)
+            },
             max_recursion: self.max_recursion.clamp(1, 128),
             scan_archives: self.scan_archives,
             heuristic: self.heuristic,
@@ -104,6 +114,18 @@ impl ScanConfig {
     pub fn with_quick_scan_excludes(mut self) -> Self {
         for prefix in QUICK_SCAN_EXCLUDE_PREFIXES {
             let excluded = PathBuf::from(prefix);
+            if !self.exclude_paths.contains(&excluded) {
+                self.exclude_paths.push(excluded);
+            }
+        }
+        self
+    }
+
+    /// Добавляет обязательные исключения полной проверки системы
+    /// (псевдофайловые системы и внутренние каталоги RustyClam).
+    pub fn with_full_scan_excludes(mut self) -> Self {
+        for path in FULL_SCAN_EXCLUDE_PATHS {
+            let excluded = PathBuf::from(path);
             if !self.exclude_paths.contains(&excluded) {
                 self.exclude_paths.push(excluded);
             }
@@ -222,7 +244,7 @@ impl From<&ScanSettings> for ScanConfig {
         let defaults = ScanConfig::default();
         ScanConfig {
             max_file_size_mb: value.max_file_size_mb.max(1),
-            max_file_count: defaults.max_file_count,
+            max_file_count: 0,
             max_recursion: defaults.max_recursion,
             scan_archives: value.scan_archives,
             heuristic: value.heuristic,
@@ -342,8 +364,15 @@ mod tests {
         }
         .sanitized();
         assert_eq!(config.max_file_size_mb, 1);
-        assert_eq!(config.max_file_count, 1);
+        assert_eq!(config.max_file_count, 0);
         assert_eq!(config.max_recursion, 128);
+
+        let capped = ScanConfig {
+            max_file_count: 999_999_999,
+            ..ScanConfig::default()
+        }
+        .sanitized();
+        assert_eq!(capped.max_file_count, 100_000_000);
     }
 
     #[test]
