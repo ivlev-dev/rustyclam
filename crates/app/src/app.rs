@@ -13,9 +13,9 @@ use rustyclam_protocol::protocol::{
     EngineStatusWire, RealtimeEvent, Request, ServerMessage, SystemStatus,
 };
 use rustyclam_protocol::types::{
-    AppSettings, Detection, EngineInfo, Language, QuarantineEntry, ScanConfig, ScanEvent,
-    ScanReport, ScanStatus, ThemeMode, UpdateOutcome, UpdateProgress, UpdateStage, max_threads,
-    new_scan_id,
+    ActiveScanInfo, AppSettings, Detection, EngineInfo, Language, QuarantineEntry, ScanConfig,
+    ScanEvent, ScanReport, ScanStatus, ThemeMode, UpdateOutcome, UpdateProgress, UpdateStage,
+    max_threads, new_scan_id,
 };
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -25,7 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const STALE_DATABASE_AGE_SECS: u64 = 3 * 24 * 60 * 60;
-const SCAN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const UPDATE_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
@@ -117,6 +116,39 @@ pub struct ScanRunning {
     pub detections: Vec<Detection>,
     pub errors: u64,
     pub started_at: Instant,
+}
+
+impl ScanRunning {
+    fn push_detection(&mut self, detection: Detection) {
+        if !self.detections.iter().any(|existing| {
+            existing.path == detection.path && existing.signature == detection.signature
+        }) {
+            self.detections.push(detection);
+        }
+    }
+}
+
+fn scan_runtime_from_info(info: &ActiveScanInfo) -> ScanRuntime {
+    match info.total_files {
+        Some(total) => {
+            let mut run = ScanRunning {
+                total,
+                done: info.done,
+                current: info.current.clone(),
+                bytes: info.bytes,
+                detections: Vec::new(),
+                errors: info.errors,
+                started_at: Instant::now(),
+            };
+            for detection in &info.detections {
+                run.push_detection(detection.clone());
+            }
+            ScanRuntime::Running(run)
+        }
+        None => ScanRuntime::Preparing {
+            targets: info.targets.clone(),
+        },
+    }
 }
 
 pub enum ScanRuntime {
@@ -608,6 +640,12 @@ impl RustyClamApp {
             DaemonInbound::Message(ServerMessage::Engine { status }) => {
                 self.apply_engine_status(status, cx);
             }
+            DaemonInbound::Message(ServerMessage::Scan { event }) => {
+                self.handle_scan_message(ScanMessage::Event(event), cx);
+            }
+            DaemonInbound::Message(ServerMessage::ScanState { scan }) => {
+                self.apply_scan_state(scan);
+            }
             DaemonInbound::Message(ServerMessage::Status { engine, system }) => {
                 self.system = system;
                 self.apply_engine_status(engine, cx);
@@ -837,7 +875,10 @@ impl RustyClamApp {
             return;
         }
         let id = new_scan_id();
-        let config = ScanConfig::from(&self.settings.scan);
+        let mut config = ScanConfig::from(&self.settings.scan);
+        if self.scan_scope == ScanScope::Quick {
+            config = config.with_quick_scan_excludes();
+        }
         self.current_scan_id = Some(id.clone());
         self.scan_cancelling = false;
         self.scan = ScanRuntime::Preparing {
@@ -846,6 +887,7 @@ impl RustyClamApp {
         cx.notify();
 
         let socket = self.socket_path.clone();
+        let request_id = id.clone();
         let request = Request::Scan {
             id,
             targets,
@@ -853,100 +895,68 @@ impl RustyClamApp {
         };
         let (tx, rx) = unbounded::<ScanMessage>();
         std::thread::spawn(move || {
-            let mut stream = match daemon_client::connect(&socket) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let _ =
-                        tx.try_send(ScanMessage::Failed(format!("daemon unavailable: {error}")));
-                    return;
-                }
+            let message = match daemon_client::request_once(&socket, &request) {
+                Ok(ServerMessage::Ack) => return,
+                Ok(ServerMessage::Error { message }) => ScanMessage::Failed(message),
+                Ok(other) => ScanMessage::Failed(unexpected_response(&other)),
+                Err(error) => ScanMessage::Failed(format!("daemon unavailable: {error}")),
             };
-            let _ = stream.set_read_timeout(Some(SCAN_READ_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT));
-            if let Err(error) = daemon_client::send_request(&mut stream, &request) {
-                let _ = tx.try_send(ScanMessage::Failed(error.to_string()));
-                return;
-            }
-            let mut reader = BufReader::new(stream);
-            loop {
-                match daemon_client::read_message(&mut reader) {
-                    Ok(Some(ServerMessage::Scan { event })) => {
-                        if tx.try_send(ScanMessage::Event(event)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(ServerMessage::Error { message })) => {
-                        let _ = tx.try_send(ScanMessage::Failed(message));
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        let _ = tx.try_send(ScanMessage::Failed(String::from(
-                            "daemon closed the connection",
-                        )));
-                        break;
-                    }
-                    Err(error) => {
-                        let _ = tx.try_send(ScanMessage::Failed(stream_error_text(&error)));
-                        break;
-                    }
-                }
-            }
+            let _ = tx.try_send(message);
         });
 
         cx.spawn(async move |this, cx| {
-            let mut last_notify = Instant::now();
-            loop {
-                let Ok(first) = rx.recv().await else {
-                    break;
-                };
-                let mut batch = vec![first];
-                while let Ok(next) = rx.try_recv() {
-                    batch.push(next);
-                }
-                let finished = batch.iter().any(|message| {
-                    matches!(message, ScanMessage::Failed(_))
-                        || matches!(message, ScanMessage::Event(ScanEvent::Finished { .. }))
-                });
-                let urgent = finished
-                    || batch.iter().any(|message| {
-                        matches!(message, ScanMessage::Event(ScanEvent::Detected { .. }))
-                    });
-                let alive = this.update(cx, |app, cx| {
-                    for message in batch {
+            if let Ok(message) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.current_scan_id.as_deref() == Some(request_id.as_str()) {
                         app.handle_scan_message(message, cx);
-                    }
-                    if urgent || last_notify.elapsed() >= Duration::from_millis(60) {
-                        last_notify = Instant::now();
                         cx.notify();
                     }
                 });
-                if alive.is_err() || finished {
-                    break;
-                }
             }
         })
         .detach();
+    }
+
+    fn apply_scan_state(&mut self, scan: Option<ActiveScanInfo>) {
+        match scan {
+            Some(info) => {
+                self.current_scan_id = Some(info.id.clone());
+                self.scan_cancelling = false;
+                self.scan = scan_runtime_from_info(&info);
+            }
+            None => {
+                if self.scan.is_scanning() || self.current_scan_id.is_some() {
+                    self.current_scan_id = None;
+                    self.scan_cancelling = false;
+                    self.scan = ScanRuntime::Idle;
+                    self.refresh_history();
+                }
+            }
+        }
     }
 
     fn handle_scan_message(&mut self, message: ScanMessage, cx: &mut Context<Self>) {
         match message {
             ScanMessage::Event(event) => match event {
                 ScanEvent::Preparing { targets } => {
-                    if self.scan.is_scanning() {
+                    if matches!(self.scan, ScanRuntime::Preparing { .. }) {
                         self.scan = ScanRuntime::Preparing { targets };
                     }
                 }
                 ScanEvent::Started { total_files, .. } => {
-                    self.scan = ScanRuntime::Running(ScanRunning {
-                        total: total_files,
-                        done: 0,
-                        current: PathBuf::new(),
-                        bytes: 0,
-                        detections: Vec::new(),
-                        errors: 0,
-                        started_at: Instant::now(),
-                    });
+                    if let ScanRuntime::Running(run) = &mut self.scan {
+                        run.total = total_files;
+                    } else {
+                        self.scan = ScanRuntime::Running(ScanRunning {
+                            total: total_files,
+                            done: 0,
+                            current: PathBuf::new(),
+                            bytes: 0,
+                            detections: Vec::new(),
+                            errors: 0,
+                            started_at: Instant::now(),
+                        });
+                    }
                 }
                 ScanEvent::Progress {
                     done,
@@ -963,7 +973,7 @@ impl RustyClamApp {
                 }
                 ScanEvent::Detected { detection } => {
                     if let ScanRuntime::Running(run) = &mut self.scan {
-                        run.detections.push(detection);
+                        run.push_detection(detection);
                     }
                 }
                 ScanEvent::Warning { .. } => {
@@ -1883,6 +1893,7 @@ fn response_kind(response: &ServerMessage) -> &'static str {
         ServerMessage::Engine { .. } => "engine",
         ServerMessage::Status { .. } => "status",
         ServerMessage::Scan { .. } => "scan",
+        ServerMessage::ScanState { .. } => "scan_state",
         ServerMessage::UpdateProgress { .. } => "update_progress",
         ServerMessage::UpdateFinished { .. } => "update_finished",
         ServerMessage::Realtime { .. } => "realtime",
@@ -2012,6 +2023,45 @@ mod tests {
         assert!(matches!(
             event_kind_from_report(&report_with(ScanStatus::Failed)),
             EventKind::ScanFailed
+        ));
+    }
+
+    #[test]
+    fn scan_runtime_from_snapshot_restores_progress_and_detections() {
+        let detection = Detection {
+            path: PathBuf::from("/tmp/eicar.com"),
+            signature: String::from("Eicar-Test-Signature"),
+        };
+        let info = ActiveScanInfo {
+            id: String::from("scan-42"),
+            targets: vec![PathBuf::from("/tmp")],
+            total_files: Some(100),
+            done: 40,
+            bytes: 2048,
+            current: PathBuf::from("/tmp/file"),
+            detections: vec![detection.clone(), detection.clone()],
+            errors: 2,
+        };
+        let runtime = scan_runtime_from_info(&info);
+        match runtime {
+            ScanRuntime::Running(run) => {
+                assert_eq!(run.total, 100);
+                assert_eq!(run.done, 40);
+                assert_eq!(run.bytes, 2048);
+                assert_eq!(run.current, PathBuf::from("/tmp/file"));
+                assert_eq!(run.errors, 2);
+                assert_eq!(run.detections.len(), 1);
+                assert_eq!(run.detections[0], detection);
+            }
+            _ => panic!("expected running scan state"),
+        }
+        let preparing_info = ActiveScanInfo {
+            total_files: None,
+            ..info
+        };
+        assert!(matches!(
+            scan_runtime_from_info(&preparing_info),
+            ScanRuntime::Preparing { targets } if targets == vec![PathBuf::from("/tmp")]
         ));
     }
 

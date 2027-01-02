@@ -360,16 +360,10 @@ fn find_freshclam(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|path| path.is_file()).cloned()
 }
 
-fn current_exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-}
-
 #[cfg(all(not(has_libfreshclam), not(windows)))]
 fn freshclam_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(directory) = current_exe_dir() {
+    if let Some(directory) = crate::paths::current_exe_dir() {
         candidates.push(directory.join("freshclam"));
         candidates.push(directory.join("lib").join("rustyclam").join("freshclam"));
         candidates.push(
@@ -387,7 +381,7 @@ fn freshclam_binary() -> Option<PathBuf> {
 #[cfg(all(not(has_libfreshclam), windows))]
 fn freshclam_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(directory) = current_exe_dir() {
+    if let Some(directory) = crate::paths::current_exe_dir() {
         candidates.push(directory.join("freshclam.exe"));
     }
     for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
@@ -533,50 +527,7 @@ mod ffi {
     }
 
     pub(super) fn certs_directory_candidates() -> Vec<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(directory) = std::env::var_os("CLAMAV_CERTS_DIR")
-            && !directory.is_empty()
-        {
-            candidates.push(PathBuf::from(directory));
-        }
-        if let Some(directory) = current_exe_dir() {
-            candidates.push(directory.join("certs"));
-            candidates.push(directory.join("lib").join("rustyclam").join("certs"));
-            candidates.push(
-                directory
-                    .join("..")
-                    .join("lib")
-                    .join("rustyclam")
-                    .join("certs"),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            candidates.push(PathBuf::from("/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/usr/local/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/var/lib/clamav/certs"));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            candidates.push(PathBuf::from("/opt/homebrew/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/usr/local/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/var/lib/clamav/certs"));
-        }
-        #[cfg(windows)]
-        {
-            for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
-                if let Some(root) = std::env::var_os(variable) {
-                    candidates.push(PathBuf::from(root).join("ClamAV").join("etc").join("certs"));
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        {
-            candidates.push(PathBuf::from("/etc/clamav/certs"));
-            candidates.push(PathBuf::from("/usr/local/etc/clamav/certs"));
-        }
-        candidates
+        crate::paths::certs_directory_candidates()
     }
 
     pub(super) fn certs_directory() -> CString {

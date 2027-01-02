@@ -85,7 +85,11 @@ fn run() -> Result<(), String> {
         std::process::id()
     ));
 
-    let engine = Arc::new(EngineProvider::new(config.resolve_database_path()));
+    let engine_tmp_dir = engine::resolve_temp_dir(&config, &runtime_dir);
+    let engine = Arc::new(EngineProvider::new(
+        config.resolve_database_path(),
+        engine_tmp_dir,
+    ));
     let _scheduler = scheduler::spawn(config.clone(), runtime_dir.clone(), engine.clone());
 
     let mut fanotify_loop_error: Option<String> = None;

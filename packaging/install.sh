@@ -53,22 +53,35 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 if [ "$(id -u)" -eq 0 ] || [ -n "${SUDO}" ]; then
     ${SUDO} install -m 0755 "${ROOT}/target/release/rustyclam-helper" /usr/local/bin/rustyclam-helper
-    ${SUDO} mkdir -p /etc/rustyclam
+    ${SUDO} install -d -m 0755 /etc/rustyclam
     if [ ! -f /etc/rustyclam/helper.json ]; then
         ${SUDO} install -m 0600 "${ROOT}/packaging/rustyclam-helper.json.example" /etc/rustyclam/helper.json
     fi
+    ${SUDO} install -d -m 0755 /var/lib/rustyclam /var/lib/rustyclam/reports
+    ${SUDO} install -d -m 0700 /var/lib/rustyclam/quarantine
+    if [ -e /usr/lib/libmspack.so.0 ] && [ ! -e /usr/lib/libclammspack.so.0 ] && [ ! -L /usr/lib/libclammspack.so.0 ]; then
+        ${SUDO} ln -s /usr/lib/libmspack.so.0 /usr/lib/libclammspack.so.0
+    fi
     ${SUDO} install -m 0644 "${ROOT}/packaging/rustyclam-helper.service" /etc/systemd/system/rustyclam-helper.service
-    if command -v systemctl >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         ${SUDO} systemctl daemon-reload
         ${SUDO} systemctl enable --now rustyclam-helper.service
         echo "Помощник установлен и запущен (rustyclam-helper.service)."
+    else
+        echo "Помощник установлен; unit /etc/systemd/system/rustyclam-helper.service будет доступен после запуска systemd."
     fi
 else
     cat <<EOF
 Для защиты on-access и системного скана установите помощник от root:
   sudo install -m 0755 "${ROOT}/target/release/rustyclam-helper" /usr/local/bin/rustyclam-helper
+  sudo install -d -m 0755 /etc/rustyclam
+  sudo test -f /etc/rustyclam/helper.json || sudo install -m 0600 "${ROOT}/packaging/rustyclam-helper.json.example" /etc/rustyclam/helper.json
+  sudo install -d -m 0755 /var/lib/rustyclam /var/lib/rustyclam/reports
+  sudo install -d -m 0700 /var/lib/rustyclam/quarantine
+  if [ -e /usr/lib/libmspack.so.0 ] && [ ! -e /usr/lib/libclammspack.so.0 ] && [ ! -L /usr/lib/libclammspack.so.0 ]; then
+    sudo ln -s /usr/lib/libmspack.so.0 /usr/lib/libclammspack.so.0
+  fi
   sudo install -D -m 0644 "${ROOT}/packaging/rustyclam-helper.service" /etc/systemd/system/rustyclam-helper.service
-  sudo install -D -m 0600 "${ROOT}/packaging/rustyclam-helper.json.example" /etc/rustyclam/helper.json
   sudo systemctl daemon-reload && sudo systemctl enable --now rustyclam-helper.service
 EOF
 fi

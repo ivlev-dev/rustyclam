@@ -11,6 +11,27 @@ OUTPUT="$2"
 VERSION="$3"
 ARCH="$4"
 
+die() {
+  echo "build-dmg.sh: $*" >&2
+  exit 1
+}
+
+[[ -d "$STAGING" ]] || die "staging directory does not exist: $STAGING"
+for rel in \
+  rustyclam \
+  rustyclamd \
+  freshclam \
+  certs/clamav.crt \
+  README.md \
+  LICENSE \
+  LICENSE-PROTOCOL \
+  LICENSE-APP \
+  OFL.txt; do
+  [[ -f "$STAGING/$rel" ]] || die "staging is missing required file: $rel"
+done
+compgen -G "$STAGING/lib/libclamav*.dylib" >/dev/null || die "staging is missing libclamav*.dylib"
+compgen -G "$STAGING/lib/libfreshclam*.dylib" >/dev/null || die "staging is missing libfreshclam*.dylib"
+
 APP_NAME="RustyClam"
 APP_BUNDLE="${APP_NAME}.app"
 WORK="$(mktemp -d)"
@@ -25,22 +46,15 @@ RESOURCES="$CONTENTS/Resources"
 mkdir -p "$MACOS_DIR/lib/rustyclam" "$RESOURCES"
 install -m 0755 "$STAGING/rustyclam" "$MACOS_DIR/rustyclam"
 install -m 0755 "$STAGING/rustyclamd" "$MACOS_DIR/rustyclamd"
-cp -a "$STAGING/lib/"*.dylib "$MACOS_DIR/lib/rustyclam/"
-if [ -f "$STAGING/freshclam" ]; then
-  install -m 0755 "$STAGING/freshclam" "$MACOS_DIR/lib/rustyclam/freshclam"
-fi
-if [ -d "$STAGING/certs" ]; then
-  cp -R "$STAGING/certs" "$MACOS_DIR/lib/rustyclam/certs"
-fi
+cp -a "$STAGING/lib/." "$MACOS_DIR/lib/rustyclam/"
+install -m 0755 "$STAGING/freshclam" "$MACOS_DIR/lib/rustyclam/freshclam"
+cp -R "$STAGING/certs" "$MACOS_DIR/lib/rustyclam/certs"
 
-if [ -f "$STAGING/README.md" ]; then
-  cp "$STAGING/README.md" "$RESOURCES/README.md"
-fi
+cp "$STAGING/README.md" "$RESOURCES/README.md"
 for license in LICENSE LICENSE-PROTOCOL LICENSE-APP OFL.txt; do
-  if [ -f "$STAGING/$license" ]; then
-    cp "$STAGING/$license" "$RESOURCES/$license"
-  fi
+  cp "$STAGING/$license" "$RESOURCES/$license"
 done
+chmod 0644 "$RESOURCES/README.md" "$RESOURCES/LICENSE" "$RESOURCES/LICENSE-PROTOCOL" "$RESOURCES/LICENSE-APP" "$RESOURCES/OFL.txt"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -77,7 +91,9 @@ PLIST
 
 ln -s /Applications "$WORK/dmgroot/Applications"
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+command -v codesign >/dev/null 2>&1 || die "codesign is required to sign the app bundle"
+codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || die "ad-hoc codesign failed"
+codesign --verify --deep --strict "$APP_DIR" >/dev/null 2>&1 || die "codesign verification failed"
 
 OUT_FILE="$OUTPUT/RustyClam-${VERSION}-macos-${ARCH}.dmg"
 rm -f "$OUT_FILE"

@@ -15,8 +15,8 @@ pub use error::{CoreError, Result};
 pub use history::{HistoryStore, MAX_HISTORY_ENTRIES};
 pub use notify::{DesktopNotifier, NoopNotifier, Notifier};
 pub use paths::{
-    AppPaths, database_path_candidates, default_database_path, quick_scan_targets,
-    realtime_watch_targets,
+    AppPaths, certs_directory_candidates, database_path_candidates, default_database_path,
+    find_certs_directory, quick_scan_targets, realtime_watch_targets,
 };
 pub use quarantine::Quarantine;
 pub use scanner::{

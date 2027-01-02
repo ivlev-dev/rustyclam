@@ -49,9 +49,18 @@ esac
 for required in \
     bin/rustyclam \
     bin/rustyclamd \
+    bin/rustyclam-helper \
     lib/rustyclam \
+    lib/rustyclam/freshclam \
+    lib/rustyclam/certs/clamav.crt \
     share/applications/rustyclam.desktop \
-    share/icons/hicolor/scalable/apps/rustyclam.svg; do
+    share/icons/hicolor/scalable/apps/rustyclam.svg \
+    share/rustyclam/helper.json.example \
+    share/licenses/rustyclam/LICENSE \
+    share/licenses/rustyclam/LICENSE-PROTOCOL \
+    share/licenses/rustyclam/LICENSE-APP \
+    share/licenses/rustyclam/OFL.txt \
+    share/doc/rustyclam/README.md; do
     [ -e "$STAGING_DIR/$required" ] || die "missing staging entry: $required"
 done
 
@@ -119,9 +128,9 @@ modules:
   - name: rustyclam
     buildsystem: simple
     build-commands:
-      - install -d /app/bin /app/lib /app/share
+      - install -d /app/bin /app/lib/rustyclam /app/share
       - cp -a bin/. /app/bin/
-      - cp -a lib/. /app/lib/
+      - cp -a lib/rustyclam/. /app/lib/rustyclam/
       - cp -a share/. /app/share/
       - install -Dm644 share/applications/rustyclam.desktop /app/share/applications/${APP_ID}.desktop
       - rm -f /app/share/applications/rustyclam.desktop

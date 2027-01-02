@@ -41,6 +41,26 @@ pub struct Detection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveScanInfo {
+    pub id: String,
+    #[serde(with = "crate::path_serde::vec")]
+    pub targets: Vec<PathBuf>,
+    pub total_files: Option<u64>,
+    pub done: u64,
+    pub bytes: u64,
+    #[serde(with = "crate::path_serde")]
+    pub current: PathBuf,
+    pub detections: Vec<Detection>,
+    pub errors: u64,
+}
+
+pub const QUICK_SCAN_EXCLUDE_PREFIXES: [&str; 3] = [
+    "/tmp/systemd-private-",
+    "/tmp/snap-private-tmp",
+    "/tmp/clamav-",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanConfig {
     pub max_file_size_mb: u64,
     pub max_file_count: u64,
@@ -77,6 +97,18 @@ impl ScanConfig {
             follow_symlinks: self.follow_symlinks,
             exclude_paths: self.exclude_paths.clone(),
         }
+    }
+
+    /// Добавляет встроенные исключения быстрой проверки, сохраняя
+    /// пользовательские исключения из настроек.
+    pub fn with_quick_scan_excludes(mut self) -> Self {
+        for prefix in QUICK_SCAN_EXCLUDE_PREFIXES {
+            let excluded = PathBuf::from(prefix);
+            if !self.exclude_paths.contains(&excluded) {
+                self.exclude_paths.push(excluded);
+            }
+        }
+        self
     }
 }
 
@@ -322,6 +354,33 @@ mod tests {
         assert_eq!(settings.theme, ThemeMode::Dark);
         assert!(!settings.auto_update);
         assert_eq!(settings.update_interval_hours, 24);
+    }
+
+    #[test]
+    fn quick_scan_config_adds_builtin_excludes_and_keeps_user_excludes() {
+        let settings = ScanSettings {
+            exclude_paths: vec![PathBuf::from("/home/user/secret")],
+            ..ScanSettings::default()
+        };
+        let config = ScanConfig::from(&settings).with_quick_scan_excludes();
+        for prefix in QUICK_SCAN_EXCLUDE_PREFIXES {
+            assert!(
+                config.exclude_paths.contains(&PathBuf::from(prefix)),
+                "missing builtin exclude {prefix}"
+            );
+        }
+        assert!(
+            config
+                .exclude_paths
+                .contains(&PathBuf::from("/home/user/secret"))
+        );
+        let repeated = config.clone().with_quick_scan_excludes();
+        assert_eq!(repeated.exclude_paths.len(), config.exclude_paths.len());
+
+        let empty = ScanConfig::from(&ScanSettings::default()).with_quick_scan_excludes();
+        for prefix in QUICK_SCAN_EXCLUDE_PREFIXES {
+            assert!(empty.exclude_paths.contains(&PathBuf::from(prefix)));
+        }
     }
 
     #[test]

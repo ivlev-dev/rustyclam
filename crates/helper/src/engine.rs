@@ -1,20 +1,35 @@
+use crate::config::HelperConfig;
 use rustyclam_core::{ClamEngine, ScanConfig};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOAD_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Приватный временный каталог ClamAV: сосед каталога карантина
+/// (обычно /var/lib/rustyclam/tmp), иначе внутри runtime-каталога.
+pub fn resolve_temp_dir(config: &HelperConfig, runtime_dir: &Path) -> PathBuf {
+    config
+        .quarantine_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && *parent != Path::new("/"))
+        .map(|parent| parent.join("tmp"))
+        .unwrap_or_else(|| runtime_dir.join("tmp"))
+}
+
 pub struct EngineProvider {
-    database_path: std::path::PathBuf,
+    database_path: PathBuf,
+    temp_dir: PathBuf,
     engine: Mutex<Option<Arc<ClamEngine>>>,
     load_lock: Mutex<()>,
     last_failure: Mutex<Option<(Instant, String)>>,
 }
 
 impl EngineProvider {
-    pub fn new(database_path: std::path::PathBuf) -> Self {
+    pub fn new(database_path: PathBuf, temp_dir: PathBuf) -> Self {
         EngineProvider {
             database_path,
+            temp_dir,
             engine: Mutex::new(None),
             load_lock: Mutex::new(()),
             last_failure: Mutex::new(None),
@@ -52,8 +67,9 @@ impl EngineProvider {
             }
         }
         crate::log::info(&format!(
-            "загрузка базы ClamAV из {}",
-            self.database_path.display()
+            "загрузка базы ClamAV из {}, tmpdir {}",
+            self.database_path.display(),
+            self.temp_dir.display()
         ));
         let load_config = ScanConfig {
             max_file_size_mb: 100,
@@ -69,7 +85,12 @@ impl EngineProvider {
                 crate::log::info(&format!("загрузка базы ClamAV: {percent}%"));
             }
         };
-        match ClamEngine::load_with_progress(&self.database_path, &load_config, &mut progress) {
+        match ClamEngine::load_with_progress_and_tmpdir(
+            &self.database_path,
+            &load_config,
+            Some(&self.temp_dir),
+            &mut progress,
+        ) {
             Ok(engine) => {
                 let engine = Arc::new(engine);
                 let mut guard = self
@@ -111,5 +132,37 @@ impl EngineProvider {
                 Err(message)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_dir_is_sibling_of_quarantine_or_falls_back_to_runtime() {
+        let config = HelperConfig::default();
+        assert_eq!(
+            resolve_temp_dir(&config, Path::new("/run/rustyclam")),
+            PathBuf::from("/var/lib/rustyclam/tmp")
+        );
+
+        let custom = HelperConfig {
+            quarantine_dir: PathBuf::from("/opt/rustyclam/quarantine"),
+            ..HelperConfig::default()
+        };
+        assert_eq!(
+            resolve_temp_dir(&custom, Path::new("/run/rustyclam")),
+            PathBuf::from("/opt/rustyclam/tmp")
+        );
+
+        let root = HelperConfig {
+            quarantine_dir: PathBuf::from("/quarantine"),
+            ..HelperConfig::default()
+        };
+        assert_eq!(
+            resolve_temp_dir(&root, Path::new("/run/rustyclam")),
+            PathBuf::from("/run/rustyclam/tmp")
+        );
     }
 }

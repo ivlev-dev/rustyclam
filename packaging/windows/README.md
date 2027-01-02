@@ -44,7 +44,7 @@
 ## Что попадает в MSI
 
 - Установка per-machine в `C:\Program Files\RustyClam`.
-- Все файлы и подпапки из `StagingDir` рекурсивно.
+- Все файлы и подпапки из `StagingDir` рекурсивно (включая все DLL ClamAV, `libclammspack.dll`, `libclamunrar*.dll`, `freshclam.exe`, `certs\`, `conf_examples\` и лицензии).
 - Ярлык «RustyClam» в общем меню «Пуск» на `rustyclam.exe`.
 - `UpgradeCode`: `1FC8B569-5B26-43C4-8633-59FD5241343E`; `ProductCode` генерируется заново при каждой сборке.
 - Major upgrade с заменой предыдущей версии и запретом отката на более старую.

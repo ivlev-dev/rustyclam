@@ -97,11 +97,14 @@ main() {
 
   require_staging "$staging_arg"
 
-  local staging output arch
+  local staging output arch script_dir install_file
   staging="$(cd "$staging_arg" && pwd)"
   mkdir -p "$output_arg"
   output="$(cd "$output_arg" && pwd)"
   arch="$(normalize_arch "$arch_arg")"
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  install_file="$script_dir/../aur/rustyclam.install"
+  [[ -f "$install_file" ]] || die "install scriptlet not found: $install_file"
 
   local root builddate pkg_size pkg_name pkg_file
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rustyclam-arch.XXXXXX")"
@@ -115,6 +118,11 @@ main() {
     "$root/usr/share/icons/hicolor/scalable/apps" \
     "$root/usr/lib/systemd/user" \
     "$root/usr/lib/systemd/system" \
+    "$root/usr/lib/systemd/user/default.target.wants" \
+    "$root/usr/lib/systemd/system/multi-user.target.wants" \
+    "$root/etc/rustyclam" \
+    "$root/var/lib/rustyclam" \
+    "$root/var/lib/rustyclam/reports" \
     "$root/usr/share/rustyclam" \
     "$root/usr/share/licenses/rustyclam" \
     "$root/usr/share/doc/rustyclam"
@@ -143,14 +151,27 @@ main() {
   sed -i 's|/usr/local/bin/rustyclam-helper|/usr/bin/rustyclam-helper|g' \
     "$root/usr/lib/systemd/system/rustyclam-helper.service"
 
+  ln -s ../rustyclamd.service \
+    "$root/usr/lib/systemd/user/default.target.wants/rustyclamd.service"
+  ln -s ../rustyclam-helper.service \
+    "$root/usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service"
+
   install -m 0644 "$staging/share/rustyclam/helper.json.example" \
     "$root/usr/share/rustyclam/helper.json.example"
+  install -m 0600 "$staging/share/rustyclam/helper.json.example" \
+    "$root/etc/rustyclam/helper.json"
+
+  install -d -m 0700 "$root/var/lib/rustyclam/quarantine"
+
+  ln -s libmspack.so.0 "$root/usr/lib/libclammspack.so.0"
 
   cp -a "$staging/share/licenses/rustyclam/." "$root/usr/share/licenses/rustyclam/"
   find "$root/usr/share/licenses/rustyclam" -type d -exec chmod 0755 {} +
   find "$root/usr/share/licenses/rustyclam" -type f -exec chmod 0644 {} +
   install -m 0644 "$staging/share/doc/rustyclam/README.md" \
     "$root/usr/share/doc/rustyclam/README.md"
+
+  install -m 0644 "$install_file" "$root/.INSTALL"
 
   builddate="${SOURCE_DATE_EPOCH:-$(date +%s)}"
   pkg_size="$(find "$root" -type f -printf '%i %s\n' | sort -u -k1,1 | awk '{sum += $2} END {print sum + 0}')"
@@ -170,12 +191,14 @@ license = GPL-2.0-only
 license = Apache-2.0
 license = MIT
 license = OFL-1.1
+backup = etc/rustyclam/helper.json
 depend = wayland
 depend = libxkbcommon
 depend = fontconfig
 depend = vulkan-icd-loader
 depend = glibc
 depend = gcc-libs
+depend = libmspack
 xdata = pkgtype=pkg
 EOF
   chmod 0644 "$root/.PKGINFO"

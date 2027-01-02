@@ -38,7 +38,9 @@ pub mod sys {
     pub const CL_ENGINE_MAX_FILES: c_int = 3;
     pub const CL_ENGINE_DB_VERSION: c_int = 8;
     pub const CL_ENGINE_DB_TIME: c_int = 9;
+    pub const CL_ENGINE_TMPDIR: c_int = 13;
     pub const CL_ENGINE_MAX_SCANTIME: c_int = 31;
+    pub const CL_ENGINE_CVDCERTSDIR: c_int = 37;
 
     pub const CL_SCAN_GENERAL_ALLMATCHES: u32 = 0x1;
     pub const CL_SCAN_GENERAL_HEURISTICS: u32 = 0x4;
@@ -100,6 +102,11 @@ pub mod sys {
         pub fn cl_engine_addref(engine: *mut cl_engine) -> cl_error_t;
         pub fn cl_engine_compile(engine: *mut cl_engine) -> cl_error_t;
         pub fn cl_engine_set_num(engine: *mut cl_engine, field: c_int, num: i64) -> cl_error_t;
+        pub fn cl_engine_set_str(
+            engine: *mut cl_engine,
+            field: c_int,
+            value: *const c_char,
+        ) -> cl_error_t;
         pub fn cl_engine_get_num(engine: *const cl_engine, field: c_int, err: *mut c_int) -> i64;
         pub fn cl_set_clcb_msg(
             callback: Option<
@@ -325,6 +332,15 @@ impl ClamEngine {
         config: &ScanConfig,
         progress: &mut dyn FnMut(f32),
     ) -> Result<Self> {
+        Self::load_with_progress_and_tmpdir(database_path, config, None, progress)
+    }
+
+    pub fn load_with_progress_and_tmpdir(
+        database_path: &Path,
+        config: &ScanConfig,
+        temp_dir: Option<&Path>,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Self> {
         ensure_initialized()?;
         let _database_guard = DATABASE_LOCK
             .read()
@@ -353,6 +369,35 @@ impl ClamEngine {
             },
             scan_options: build_scan_options(&config),
         };
+
+        if let Some(certs_dir) = crate::paths::find_certs_directory() {
+            let c_certs = path_to_cstring(&certs_dir)?;
+            let ret = unsafe {
+                sys::cl_engine_set_str(engine.raw, sys::CL_ENGINE_CVDCERTSDIR, c_certs.as_ptr())
+            };
+            if ret != sys::CL_SUCCESS {
+                return Err(CoreError::ClamAv(format!(
+                    "не удалось задать каталог сертификатов ClamAV {}: {}",
+                    certs_dir.display(),
+                    error_text(ret)
+                )));
+            }
+        }
+
+        if let Some(temp_dir) = temp_dir {
+            ensure_private_temp_dir(temp_dir)?;
+            let c_tmp = path_to_cstring(temp_dir)?;
+            let ret = unsafe {
+                sys::cl_engine_set_str(engine.raw, sys::CL_ENGINE_TMPDIR, c_tmp.as_ptr())
+            };
+            if ret != sys::CL_SUCCESS {
+                return Err(CoreError::ClamAv(format!(
+                    "не удалось задать временный каталог ClamAV {}: {}",
+                    temp_dir.display(),
+                    error_text(ret)
+                )));
+            }
+        }
 
         const GIB: i64 = 1024 * 1024 * 1024;
         set_num(engine.raw, sys::CL_ENGINE_MAX_FILESIZE, 4 * GIB)?;
@@ -556,6 +601,40 @@ impl Drop for ClamEngine {
     }
 }
 
+fn ensure_private_temp_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|error| {
+        CoreError::ClamAv(format!(
+            "не удалось создать временный каталог ClamAV {}: {error}",
+            path.display()
+        ))
+    })?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        CoreError::ClamAv(format!(
+            "не удалось проверить временный каталог ClamAV {}: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CoreError::ClamAv(format!(
+            "временный каталог ClamAV должен быть обычным каталогом: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                CoreError::ClamAv(format!(
+                    "не удалось ограничить права временного каталога ClamAV {}: {error}",
+                    path.display()
+                ))
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn set_num(engine: *mut sys::cl_engine, field: c_int, value: i64) -> Result<()> {
     let ret = unsafe { sys::cl_engine_set_num(engine, field, value) };
     if ret != sys::CL_SUCCESS {
@@ -719,6 +798,33 @@ mod tests {
         };
         assert!(not_infected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_load_uses_private_tmpdir() {
+        let Some(db) = test_database_path() else {
+            eprintln!("пропуск: базы ClamAV не найдены");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "rustyclam-clamav-tmp-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let engine = ClamEngine::load_with_progress_and_tmpdir(
+            &db,
+            &ScanConfig::default(),
+            Some(&tmp),
+            &mut |_| {},
+        )
+        .expect("движок должен загрузиться с отдельным tmpdir");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(engine.info().databases_loaded);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

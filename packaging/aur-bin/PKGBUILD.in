@@ -7,12 +7,15 @@ pkgdesc="Antivirus for Linux desktop powered by ClamAV (prebuilt binary package)
 arch=('x86_64' 'aarch64')
 url="https://github.com/ivlev-dev/rustyclam"
 license=('GPL-2.0-only' 'Apache-2.0' 'MIT' 'OFL-1.1')
-depends=('glibc' 'gcc-libs' 'libxkbcommon' 'wayland' 'fontconfig' 'vulkan-icd-loader')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'wayland' 'fontconfig' 'vulkan-icd-loader' 'libmspack')
+makedepends=('curl' 'libarchive')
 provides=('rustyclam')
 conflicts=('rustyclam')
 options=('!strip' '!debug')
 source=()
 sha256sums=()
+backup=('etc/rustyclam/helper.json')
+install=rustyclam.install
 
 _detect_variant() {
   if [ "${CARCH:-$(uname -m)}" = "aarch64" ]; then
@@ -57,6 +60,10 @@ prepare() {
 }
 
 package() {
+  mkdir -p "${pkgdir}"
   bsdtar -xf "${srcdir}/${_asset}" -C "${pkgdir}" \
-    --exclude '.PKGINFO' --exclude '.BUILDINFO' --exclude '.MTREE'
+    --exclude '.PKGINFO' --exclude '.BUILDINFO' --exclude '.MTREE' --exclude '.INSTALL'
+  chmod 0600 "${pkgdir}/etc/rustyclam/helper.json"
+  chmod 0755 "${pkgdir}/var/lib/rustyclam" "${pkgdir}/var/lib/rustyclam/reports"
+  chmod 0700 "${pkgdir}/var/lib/rustyclam/quarantine"
 }

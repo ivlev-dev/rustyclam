@@ -29,6 +29,7 @@ pub fn build_full_scan_excludes(config: &HelperConfig, runtime_dir: &Path) -> Ve
     push_unique(config.reports_dir.clone());
     push_unique(runtime_dir.to_path_buf());
     push_unique(config.resolve_database_path());
+    push_unique(crate::engine::resolve_temp_dir(config, runtime_dir));
     paths
 }
 
@@ -201,6 +202,7 @@ mod tests {
             "/proc",
             "/var/lib/rustyclam/quarantine",
             "/var/lib/rustyclam/reports",
+            "/var/lib/rustyclam/tmp",
             "/run/rustyclam",
         ] {
             assert!(

@@ -44,9 +44,18 @@ esac
 for required in \
     bin/rustyclam \
     bin/rustyclamd \
+    bin/rustyclam-helper \
     lib/rustyclam \
+    lib/rustyclam/freshclam \
+    lib/rustyclam/certs/clamav.crt \
     share/applications/rustyclam.desktop \
-    share/icons/hicolor/scalable/apps/rustyclam.svg; do
+    share/icons/hicolor/scalable/apps/rustyclam.svg \
+    share/rustyclam/helper.json.example \
+    share/licenses/rustyclam/LICENSE \
+    share/licenses/rustyclam/LICENSE-PROTOCOL \
+    share/licenses/rustyclam/LICENSE-APP \
+    share/licenses/rustyclam/OFL.txt \
+    share/doc/rustyclam/README.md; do
     [ -e "$STAGING_DIR/$required" ] || die "missing staging entry: $required"
 done
 
@@ -60,8 +69,10 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rustyclam-snap.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 PRIME_DIR="$WORK_DIR/prime"
-mkdir -p "$PRIME_DIR"
-cp -a "$STAGING_DIR/bin" "$STAGING_DIR/lib" "$STAGING_DIR/share" "$PRIME_DIR/"
+mkdir -p "$PRIME_DIR/bin" "$PRIME_DIR/lib/rustyclam" "$PRIME_DIR/share"
+cp -a "$STAGING_DIR/bin/." "$PRIME_DIR/bin/"
+cp -a "$STAGING_DIR/lib/rustyclam/." "$PRIME_DIR/lib/rustyclam/"
+cp -a "$STAGING_DIR/share/." "$PRIME_DIR/share/"
 
 mkdir -p "$PRIME_DIR/meta/gui"
 cp "$STAGING_DIR/share/icons/hicolor/scalable/apps/rustyclam.svg" "$PRIME_DIR/meta/gui/rustyclam.svg"
@@ -110,6 +121,9 @@ if command -v unsquashfs >/dev/null 2>&1; then
     unsquashfs -cat "$OUTPUT_FILE" meta/snap.yaml >/dev/null
     unsquashfs -cat "$OUTPUT_FILE" meta/gui/rustyclam.desktop >/dev/null
     unsquashfs -cat "$OUTPUT_FILE" meta/gui/rustyclam.svg >/dev/null
+    unsquashfs -cat "$OUTPUT_FILE" bin/rustyclam-helper >/dev/null
+    unsquashfs -cat "$OUTPUT_FILE" lib/rustyclam/freshclam >/dev/null
+    unsquashfs -cat "$OUTPUT_FILE" share/rustyclam/helper.json.example >/dev/null
 fi
 
 echo "$OUTPUT_FILE"

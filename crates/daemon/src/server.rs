@@ -1,6 +1,6 @@
 use crate::protocol::{
-    AppSettings, DaemonConfig, EngineStatusWire, RealtimeEvent, Request, ScanReport, ServerMessage,
-    SystemStatus, Verdict,
+    ActiveScanInfo, AppSettings, DaemonConfig, EngineStatusWire, RealtimeEvent, Request,
+    ScanReport, ServerMessage, SystemStatus, Verdict,
 };
 use async_channel::{Sender, TryRecvError, TrySendError};
 use chrono::{DateTime, Utc};
@@ -58,10 +58,7 @@ struct ScanCleanup<'a> {
 
 impl Drop for ScanCleanup<'_> {
     fn drop(&mut self) {
-        let mut guard = lock_mutex(&self.state.current_scan);
-        if guard.as_ref().is_some_and(|active| active.id == self.id) {
-            *guard = None;
-        }
+        remove_active_scan(self.state, self.id);
     }
 }
 
@@ -90,6 +87,7 @@ impl ServerHandle {
 struct ActiveScan {
     id: String,
     cancel: Arc<AtomicBool>,
+    info: Mutex<ActiveScanInfo>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +144,32 @@ fn broadcast(state: &SharedState, message: ServerMessage) {
         let mut subscribers = lock_mutex(&state.subscribers);
         subscribers.retain(|sender| !failed.iter().any(|bad| bad.same_channel(sender)));
     }
+}
+
+fn remove_active_scan(state: &SharedState, id: &str) {
+    let mut guard = lock_mutex(&state.current_scan);
+    if guard.as_ref().is_some_and(|active| active.id == id) {
+        *guard = None;
+    }
+}
+
+fn update_active_scan(state: &SharedState, id: &str, mutate: impl FnOnce(&mut ActiveScanInfo)) {
+    let guard = lock_mutex(&state.current_scan);
+    let Some(active) = guard.as_ref() else {
+        return;
+    };
+    if active.id != id {
+        return;
+    }
+    let mut info = lock_mutex(&active.info);
+    mutate(&mut info);
+}
+
+fn active_scan_snapshot(state: &SharedState) -> Option<ActiveScanInfo> {
+    let guard = lock_mutex(&state.current_scan);
+    let active = guard.as_ref()?;
+    let info = lock_mutex(&active.info);
+    Some(info.clone())
 }
 
 fn send_message(writer: &mut Stream, message: &ServerMessage) -> io::Result<()> {
@@ -625,6 +649,15 @@ fn load_engine(state: &Arc<SharedState>) {
         state.reload_again.store(true, Ordering::SeqCst);
         return;
     }
+    let clamav_tmp = state.paths.data_dir.join("clamav-tmp");
+    if let Err(error) =
+        std::fs::create_dir_all(&clamav_tmp).and_then(|_| set_mode(&clamav_tmp, 0o700))
+    {
+        crate::logging::warn(format!(
+            "clamav temp dir preparation failed for {}: {error}",
+            clamav_tmp.display()
+        ));
+    }
     loop {
         state.reload_again.store(false, Ordering::SeqCst);
         let generation = state.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -645,8 +678,11 @@ fn load_engine(state: &Arc<SharedState>) {
             },
         );
         let mut last_percent: Option<u8> = None;
-        let result =
-            ClamEngine::load_with_progress(&config.database_path, &config.scan, &mut |fraction| {
+        let result = ClamEngine::load_with_progress_and_tmpdir(
+            &config.database_path,
+            &config.scan,
+            Some(&clamav_tmp),
+            &mut |fraction| {
                 let percent = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let should_send = match last_percent {
                     Some(last) => percent.abs_diff(last) >= 2,
@@ -672,7 +708,8 @@ fn load_engine(state: &Arc<SharedState>) {
                         },
                     );
                 }
-            });
+            },
+        );
         match result {
             Ok(engine) => {
                 let info = engine.info().clone();
@@ -755,6 +792,10 @@ fn handle_subscribe(state: &Arc<SharedState>, writer: &mut Stream) {
         guard.clone()
     };
     let mut failed = send_message(writer, &ServerMessage::Engine { status }).is_err();
+    if !failed {
+        let scan = active_scan_snapshot(state);
+        failed = send_message(writer, &ServerMessage::ScanState { scan }).is_err();
+    }
     while !failed && !state.stop.load(Ordering::SeqCst) {
         let subscribed = {
             let subscribers = lock_mutex(&state.subscribers);
@@ -790,78 +831,158 @@ fn handle_scan(
     config: ScanConfig,
 ) {
     let config = config.sanitized();
+    let engine = { lock_mutex(&state.engine).clone() };
+    let Some(engine) = engine else {
+        send_error(writer, "engine is not ready");
+        return;
+    };
+    let workers = lock_mutex(&state.config).scan_threads.clamp(1, 32) as usize;
     let cancel = Arc::new(AtomicBool::new(false));
+    let info = ActiveScanInfo {
+        id: id.clone(),
+        targets: targets.clone(),
+        total_files: None,
+        done: 0,
+        bytes: 0,
+        current: PathBuf::new(),
+        detections: Vec::new(),
+        errors: 0,
+    };
     {
         let mut guard = lock_mutex(&state.current_scan);
         if guard.is_some() {
             drop(guard);
-            let _ = send_message(
-                writer,
-                &ServerMessage::Error {
-                    message: String::from("another scan is already running"),
-                },
-            );
+            send_error(writer, "another scan is already running");
             return;
         }
         *guard = Some(ActiveScan {
             id: id.clone(),
             cancel: cancel.clone(),
+            info: Mutex::new(info),
         });
     }
+    let thread_state = state.clone();
+    let thread_id = id.clone();
+    std::thread::spawn(move || {
+        run_scan(
+            thread_state,
+            thread_id,
+            targets,
+            config,
+            cancel,
+            engine,
+            workers,
+        );
+    });
+    let _ = send_message(writer, &ServerMessage::Ack);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan(
+    state: Arc<SharedState>,
+    id: String,
+    targets: Vec<PathBuf>,
+    config: ScanConfig,
+    cancel: Arc<AtomicBool>,
+    engine: Arc<ClamEngine>,
+    workers: usize,
+) {
     let _cleanup = ScanCleanup {
         state: state.as_ref(),
         id: &id,
     };
-    let mut write_failed = false;
     let mut last_progress = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    let engine = { lock_mutex(&state.engine).clone() };
-    match engine {
-        Some(engine) => {
-            let workers = lock_mutex(&state.config).scan_threads.clamp(1, 32) as usize;
-            scan_with_engine_parallel(&engine, &targets, &config, &cancel, workers, &mut |event| {
-                if let ScanEvent::Finished { report } = &event {
-                    let store = HistoryStore::new(state.paths.history_file());
-                    if let Err(error) = store.append(report) {
-                        crate::logging::error(format!(
-                            "history append failed for scan {}: {error}",
-                            report.id
-                        ));
+    scan_with_engine_parallel(&engine, &targets, &config, &cancel, workers, &mut |event| {
+        match &event {
+            ScanEvent::Preparing { targets } => {
+                update_active_scan(&state, &id, |info| {
+                    info.targets = targets.clone();
+                    info.total_files = None;
+                    info.done = 0;
+                    info.bytes = 0;
+                    info.current = PathBuf::new();
+                    info.detections.clear();
+                    info.errors = 0;
+                });
+            }
+            ScanEvent::Started {
+                total_files,
+                targets,
+            } => {
+                update_active_scan(&state, &id, |info| {
+                    info.targets = targets.clone();
+                    info.total_files = Some(*total_files);
+                });
+            }
+            ScanEvent::Progress {
+                done,
+                total,
+                current,
+                bytes,
+            } => {
+                update_active_scan(&state, &id, |info| {
+                    info.total_files = Some(*total);
+                    info.done = *done;
+                    info.bytes = *bytes;
+                    info.current = current.clone();
+                });
+            }
+            ScanEvent::Detected { detection } => {
+                update_active_scan(&state, &id, |info| {
+                    if !info.detections.iter().any(|existing| {
+                        existing.path == detection.path && existing.signature == detection.signature
+                    }) {
+                        info.detections.push(detection.clone());
                     }
-                    crate::logging::info(format!(
-                        "scan finished: id={} status={:?} files={} errors={} detections={}",
-                        report.id,
-                        report.status,
-                        report.files_scanned,
-                        report.errors,
-                        report.detections.len()
-                    ));
-                }
-                if write_failed {
-                    return;
-                }
-                if matches!(event, ScanEvent::Progress { .. }) {
-                    if last_progress.elapsed() < Duration::from_millis(100) {
-                        return;
+                });
+            }
+            ScanEvent::Warning { path, message } => {
+                match path {
+                    Some(path) => crate::logging::warn(format!(
+                        "scan {} warning: {}: {message}",
+                        id,
+                        path.display()
+                    )),
+                    None => {
+                        crate::logging::warn(format!("scan {id} warning: {message}"));
                     }
-                    last_progress = Instant::now();
                 }
-                if send_message(writer, &ServerMessage::Scan { event }).is_err() {
-                    write_failed = true;
-                    cancel.store(true, Ordering::SeqCst);
-                }
-            });
+                update_active_scan(&state, &id, |info| {
+                    info.errors = info.errors.saturating_add(1);
+                });
+            }
+            ScanEvent::Finished { .. } => {}
         }
-        None => {
-            let _ = send_message(
-                writer,
-                &ServerMessage::Error {
-                    message: String::from("engine is not ready"),
-                },
-            );
+        if let ScanEvent::Finished { report } = &event {
+            let store = HistoryStore::new(state.paths.history_file());
+            if let Err(error) = store.append(report) {
+                crate::logging::error(format!(
+                    "history append failed for scan {}: {error}",
+                    report.id
+                ));
+            }
+            crate::logging::info(format!(
+                "scan finished: id={} status={:?} files={} errors={} detections={}",
+                report.id,
+                report.status,
+                report.files_scanned,
+                report.errors,
+                report.detections.len()
+            ));
+            remove_active_scan(&state, &id);
+            broadcast(&state, ServerMessage::Scan { event });
+            return;
         }
-    }
+        if matches!(event, ScanEvent::Progress { .. }) {
+            if last_progress.elapsed() < Duration::from_millis(100) {
+                return;
+            }
+            last_progress = Instant::now();
+        }
+        broadcast(&state, ServerMessage::Scan { event });
+    });
 }
 
 fn handle_cancel(state: &SharedState, writer: &mut Stream, id: &str) {
@@ -1688,12 +1809,8 @@ mod tests {
         let eicar = scan_dir.join("eicar.com");
         std::fs::write(&eicar, EICAR).unwrap();
 
-        let mut scan_stream = crate::client::connect(&socket).unwrap();
-        scan_stream
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .unwrap();
-        crate::client::send_request(
-            &mut scan_stream,
+        let started = crate::client::request_once(
+            &socket,
             &Request::Scan {
                 id: String::from("scan-1"),
                 targets: vec![scan_dir.clone()],
@@ -1701,10 +1818,10 @@ mod tests {
             },
         )
         .unwrap();
-        let mut scan_reader = BufReader::new(scan_stream);
+        assert!(matches!(started, ServerMessage::Ack));
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut detected = Vec::new();
-        let finished = read_until(&mut scan_reader, deadline, |message| match message {
+        let finished = read_until(&mut reader, deadline, |message| match message {
             ServerMessage::Scan {
                 event: ScanEvent::Detected { detection },
             } => {
@@ -1775,6 +1892,95 @@ mod tests {
                 assert!(verdict.error.is_some());
             }
             other => panic!("unexpected verdict response: {other:?}"),
+        }
+
+        handle.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_scan_connection_does_not_cancel_scan() {
+        let root = temp_root("scan-disconnect");
+        let paths = AppPaths::with_root(root.clone());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.socket_path();
+        let handle = serve(DaemonOptions {
+            paths: paths.clone(),
+            socket_path: socket.clone(),
+            config: base_config(false),
+            watch_paths: vec![root.join("Downloads")],
+            notify: false,
+        })
+        .unwrap();
+
+        let (_subscription, mut reader) = connect_subscribed(&socket);
+        wait_ready(&mut reader);
+
+        let scan_dir = root.join("scan-target");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        let eicar = scan_dir.join("eicar.com");
+        std::fs::write(&eicar, EICAR).unwrap();
+        for index in 0..40 {
+            std::fs::write(
+                scan_dir.join(format!("note-{index}.txt")),
+                format!("harmless text {index}"),
+            )
+            .unwrap();
+        }
+
+        let mut scan_stream = crate::client::connect(&socket).unwrap();
+        scan_stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        crate::client::send_request(
+            &mut scan_stream,
+            &Request::Scan {
+                id: String::from("scan-disconnect"),
+                targets: vec![scan_dir.clone()],
+                config: ScanConfig::default(),
+            },
+        )
+        .unwrap();
+        let mut scan_reader = BufReader::new(scan_stream);
+        let ack = crate::client::read_message(&mut scan_reader)
+            .unwrap()
+            .expect("daemon should acknowledge scan");
+        assert!(
+            matches!(ack, ServerMessage::Ack),
+            "expected Ack, got {ack:?}"
+        );
+        drop(scan_reader);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let finished = read_until(&mut reader, deadline, |message| match message {
+            ServerMessage::Scan {
+                event: ScanEvent::Finished { .. },
+            } => true,
+            ServerMessage::Error { message } => panic!("scan error: {message}"),
+            _ => false,
+        });
+        let ServerMessage::Scan {
+            event: ScanEvent::Finished { report },
+        } = finished
+        else {
+            panic!("expected finished event");
+        };
+        assert_eq!(report.status, ScanStatus::ThreatsFound);
+        assert_ne!(report.status, ScanStatus::Cancelled);
+        assert_eq!(report.detections.len(), 1);
+        assert_eq!(report.detections[0].path, eicar);
+        assert_eq!(report.detections[0].signature, "Eicar-Test-Signature");
+
+        let history = crate::client::request_once(&socket, &Request::HistoryList).unwrap();
+        match history {
+            ServerMessage::History { reports } => {
+                assert!(
+                    reports.iter().any(|item| item.id == report.id),
+                    "finished report must be in history"
+                );
+            }
+            other => panic!("unexpected history response: {other:?}"),
         }
 
         handle.stop();

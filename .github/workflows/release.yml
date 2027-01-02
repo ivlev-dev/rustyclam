@@ -127,6 +127,64 @@ jobs:
 
           (cd dist && sha256sum * > "SHA256SUMS-linux-${ARCH}_${VARIANT}.txt")
           ls -lh dist
+      - name: Verify package payloads
+        run: |
+          set -euo pipefail
+          tmp_list="$(mktemp)"
+
+          arch_pkg="$(find dist -maxdepth 1 -name 'rustyclam-*.pkg.tar.zst' -print -quit)"
+          test -n "$arch_pkg"
+          bsdtar -tf "$arch_pkg" | sed 's:/$::' > "$tmp_list"
+          for rel in \
+            .INSTALL \
+            etc/rustyclam/helper.json \
+            var/lib/rustyclam \
+            var/lib/rustyclam/quarantine \
+            var/lib/rustyclam/reports \
+            usr/lib/libclammspack.so.0 \
+            usr/lib/systemd/user/default.target.wants/rustyclamd.service \
+            usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service; do
+            grep -qxF "$rel" "$tmp_list" || { echo "arch package is missing: $rel" >&2; exit 1; }
+          done
+          bsdtar -xOf "$arch_pkg" .PKGINFO > "$tmp_list"
+          grep -qxF 'backup = etc/rustyclam/helper.json' "$tmp_list"
+          grep -qxF 'depend = libmspack' "$tmp_list"
+
+          for deb in dist/rustyclam_*.deb; do
+            [ -f "$deb" ] || { echo "debian package not found" >&2; exit 1; }
+            dpkg-deb --fsys-tarfile "$deb" | tar -tf - | sed 's:^\./::; s:/$::' > "$tmp_list"
+            for rel in \
+              etc/rustyclam/helper.json \
+              var/lib/rustyclam \
+              var/lib/rustyclam/quarantine \
+              var/lib/rustyclam/reports \
+              usr/lib/systemd/user/default.target.wants/rustyclamd.service \
+              usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service; do
+              grep -qxF "$rel" "$tmp_list" || { echo "$deb is missing: $rel" >&2; exit 1; }
+            done
+            dpkg-deb --ctrl-tarfile "$deb" | tar -tf - > "$tmp_list"
+            grep -qE '^(\./)?postinst$' "$tmp_list"
+            grep -qE '^(\./)?postrm$' "$tmp_list"
+            dpkg-deb --ctrl-tarfile "$deb" | tar -xOf - ./conffiles > "$tmp_list"
+            grep -qxF '/etc/rustyclam/helper.json' "$tmp_list"
+          done
+
+          for rpm_file in dist/rustyclam-*.rpm; do
+            [ -f "$rpm_file" ] || { echo "rpm package not found" >&2; exit 1; }
+            rpm -qpl "$rpm_file" | sed 's:/$::' > "$tmp_list"
+            for rel in \
+              /etc/rustyclam/helper.json \
+              /var/lib/rustyclam \
+              /var/lib/rustyclam/quarantine \
+              /var/lib/rustyclam/reports \
+              /usr/lib/systemd/user/default.target.wants/rustyclamd.service \
+              /usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service; do
+              grep -qxF "$rel" "$tmp_list" || { echo "$rpm_file is missing: $rel" >&2; exit 1; }
+            done
+            rpm -qcp "$rpm_file" | sed 's:/$::' > "$tmp_list"
+            grep -qxF '/etc/rustyclam/helper.json' "$tmp_list"
+          done
+          echo "Package payload verification passed."
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -334,6 +392,7 @@ jobs:
           chmod 0755 "$WORK"
           mkdir -p "$WORK/pkg"
           cp packaging/aur/PKGBUILD "$WORK/pkg/PKGBUILD"
+          cp packaging/aur/rustyclam.install "$WORK/pkg/rustyclam.install"
           curl -L --fail -o "$WORK/rustyclam-${VERSION}.tar.gz" \
             "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${RELEASE_TAG}.tar.gz"
           SHA="$(sha256sum "$WORK/rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
@@ -342,6 +401,24 @@ jobs:
           chown -R builder:builder "$WORK/pkg"
           runuser -u builder -- bash -lc "cd '$WORK/pkg' && makepkg -f --noconfirm"
           ls -lh "$WORK/pkg"/*.pkg.tar.zst
+
+          pkg="$(find "$WORK/pkg" -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg"
+          bsdtar -tf "$pkg" | sed 's:/$::' > "$WORK/pkg-files.txt"
+          for rel in \
+            .INSTALL \
+            etc/rustyclam/helper.json \
+            var/lib/rustyclam \
+            var/lib/rustyclam/quarantine \
+            var/lib/rustyclam/reports \
+            usr/lib/libclammspack.so.0 \
+            usr/lib/systemd/user/default.target.wants/rustyclamd.service \
+            usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service; do
+            grep -qxF "$rel" "$WORK/pkg-files.txt" || { echo "AUR source package is missing: $rel" >&2; exit 1; }
+          done
+          bsdtar -xOf "$pkg" .PKGINFO > "$WORK/pkginfo.txt"
+          grep -qxF 'backup = etc/rustyclam/helper.json' "$WORK/pkginfo.txt"
+          grep -qxF 'depend = libmspack' "$WORK/pkginfo.txt"
 
   publish-aur:
     needs: [create-release, package-linux, aur-source-check]
@@ -384,6 +461,7 @@ jobs:
           sha_src="$(sha256sum "$WORK/rustyclam-${VERSION}.tar.gz" | awk '{print $1}')"
 
           cp packaging/aur/PKGBUILD "$WORK/src/PKGBUILD"
+          cp packaging/aur/rustyclam.install "$WORK/src/rustyclam.install"
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/; s/^sha256sums=.*/sha256sums=('${sha_src}')/" "$WORK/src/PKGBUILD"
 
           sed \
@@ -394,11 +472,16 @@ jobs:
             -e "s/@SHA_X86_64_V4@/${sha_v4}/g" \
             -e "s/@SHA_AARCH64_ARM64@/${sha_arm}/g" \
             packaging/aur-bin/PKGBUILD.in > "$WORK/bin/PKGBUILD"
+          cp packaging/aur/rustyclam.install "$WORK/bin/rustyclam.install"
 
           useradd -m builder
           chown -R builder:builder "$WORK/src" "$WORK/bin"
           runuser -u builder -- bash -lc "cd '$WORK/src' && makepkg --printsrcinfo -p PKGBUILD > .SRCINFO"
           runuser -u builder -- bash -lc "cd '$WORK/bin' && makepkg --printsrcinfo -p PKGBUILD > .SRCINFO"
+          for srcinfo in "$WORK/src/.SRCINFO" "$WORK/bin/.SRCINFO"; do
+            grep -qE '^[[:space:]]*install = rustyclam\.install$' "$srcinfo" \
+              || { echo "missing install entry in $srcinfo" >&2; exit 1; }
+          done
 
           mkdir -p ~/.ssh
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
@@ -413,10 +496,10 @@ jobs:
             local src_dir="$2"
             rm -rf "$WORK/repo-$pkg"
             git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$WORK/repo-$pkg"
-            cp "$src_dir/PKGBUILD" "$src_dir/.SRCINFO" "$WORK/repo-$pkg/"
+            cp "$src_dir/PKGBUILD" "$src_dir/.SRCINFO" "$src_dir/rustyclam.install" "$WORK/repo-$pkg/"
             (
               cd "$WORK/repo-$pkg"
-              git add PKGBUILD .SRCINFO
+              git add PKGBUILD .SRCINFO rustyclam.install
               if ! git diff --cached --quiet; then
                 git commit -m "chore: обновить пакет до версии ${VERSION}"
                 git push origin HEAD:master

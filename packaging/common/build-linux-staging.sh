@@ -43,7 +43,7 @@ export CLAMAV_INCLUDE_DIR="$SDK/usr/local/include"
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 
-RPATH_FLAG='-C link-arg=-Wl,-rpath,$ORIGIN/../lib/rustyclam'
+RPATH_FLAG='-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib/rustyclam'
 if [ "$ARCH" = "x86_64" ]; then
   TARGET="x86_64-unknown-linux-gnu"
   TARGET_FLAGS_VAR="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"

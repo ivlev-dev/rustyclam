@@ -112,8 +112,14 @@ main() {
     "$root/usr/share/icons/hicolor/scalable/apps" \
     "$root/usr/lib/systemd/user" \
     "$root/usr/lib/systemd/system" \
+    "$root/usr/lib/systemd/user/default.target.wants" \
+    "$root/usr/lib/systemd/system/multi-user.target.wants" \
+    "$root/etc/rustyclam" \
+    "$root/var/lib/rustyclam" \
+    "$root/var/lib/rustyclam/reports" \
     "$root/usr/share/rustyclam" \
     "$root/usr/share/doc/rustyclam"
+  install -d -m 0700 "$root/var/lib/rustyclam/quarantine"
 
   install -m 0755 "$staging/bin/rustyclam" "$root/usr/bin/rustyclam"
   install -m 0755 "$staging/bin/rustyclamd" "$root/usr/bin/rustyclamd"
@@ -139,8 +145,15 @@ main() {
   sed -i 's|/usr/local/bin/rustyclam-helper|/usr/bin/rustyclam-helper|g' \
     "$root/usr/lib/systemd/system/rustyclam-helper.service"
 
+  ln -s ../rustyclamd.service \
+    "$root/usr/lib/systemd/user/default.target.wants/rustyclamd.service"
+  ln -s ../rustyclam-helper.service \
+    "$root/usr/lib/systemd/system/multi-user.target.wants/rustyclam-helper.service"
+
   install -m 0644 "$staging/share/rustyclam/helper.json.example" \
     "$root/usr/share/rustyclam/helper.json.example"
+  install -m 0600 "$staging/share/rustyclam/helper.json.example" \
+    "$root/etc/rustyclam/helper.json"
 
   cp -a "$staging/share/licenses/rustyclam/." "$root/usr/share/doc/rustyclam/"
   install -m 0644 "$staging/share/doc/rustyclam/README.md" \
@@ -177,6 +190,76 @@ Description: Antivirus for Linux desktop powered by ClamAV
  /usr/lib/rustyclam.
 EOF
   chmod 0644 "$root/DEBIAN/control"
+
+  printf '%s\n' /etc/rustyclam/helper.json > "$root/DEBIAN/conffiles"
+  chmod 0644 "$root/DEBIAN/conffiles"
+
+  cat > "$root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+
+setup_rustyclam() {
+    install -d -m 0755 /etc/rustyclam
+    if [ ! -f /etc/rustyclam/helper.json ] && [ -f /usr/share/rustyclam/helper.json.example ]; then
+        install -m 0600 /usr/share/rustyclam/helper.json.example /etc/rustyclam/helper.json
+    fi
+
+    install -d -m 0755 /var/lib/rustyclam /var/lib/rustyclam/reports
+    install -d -m 0700 /var/lib/rustyclam/quarantine
+
+    for dir in /usr/lib /usr/lib64 /usr/lib/*-linux-gnu; do
+        [ -d "$dir" ] || continue
+        target="$dir/libmspack.so.0"
+        link="$dir/libclammspack.so.0"
+        if [ -e "$target" ]; then
+            if [ -L "$link" ] && [ ! -e "$link" ]; then
+                rm -f "$link"
+            fi
+            if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+                ln -s libmspack.so.0 "$link" || :
+            fi
+        fi
+    done
+}
+
+if [ "${1:-configure}" = "configure" ]; then
+    setup_rustyclam
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || :
+    fi
+fi
+exit 0
+EOF
+  chmod 0755 "$root/DEBIAN/postinst"
+
+  cat > "$root/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+
+cleanup_mspack_symlink() {
+    for dir in /usr/lib /usr/lib64 /usr/lib/*-linux-gnu; do
+        [ -d "$dir" ] || continue
+        link="$dir/libclammspack.so.0"
+        if [ -L "$link" ]; then
+            target="$(readlink "$link" 2>/dev/null || true)"
+            if [ "$target" = "libmspack.so.0" ] || [ "$target" = "$dir/libmspack.so.0" ]; then
+                rm -f "$link" || :
+            fi
+        fi
+    done
+}
+
+case "${1:-}" in
+    remove|purge)
+        cleanup_mspack_symlink
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || :
+        fi
+        ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$root/DEBIAN/postrm"
 
   (
     cd "$root"

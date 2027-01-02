@@ -28,10 +28,44 @@ pub fn new_scan_id() -> String {
 }
 
 fn is_excluded(path: &Path, config: &ScanConfig) -> bool {
-    config
-        .exclude_paths
-        .iter()
-        .any(|excluded| !excluded.as_os_str().is_empty() && path.starts_with(excluded))
+    config.exclude_paths.iter().any(|excluded| {
+        if excluded.as_os_str().is_empty() {
+            return false;
+        }
+        if path.starts_with(excluded) {
+            return true;
+        }
+        // Префиксные исключения вида "/tmp/systemd-private-" сопоставляются
+        // как сырой префикс пути: Path::starts_with сравнивает только целые
+        // компоненты и для динамических имён каталогов не подходит.
+        let prefix_name = excluded.file_name().and_then(|name| name.to_str());
+        if !prefix_name.is_some_and(|name| name.ends_with('-')) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str()
+                .as_bytes()
+                .starts_with(excluded.as_os_str().as_bytes())
+        }
+        #[cfg(not(unix))]
+        {
+            path.to_string_lossy()
+                .starts_with(excluded.to_string_lossy().as_ref())
+        }
+    })
+}
+
+fn is_not_found_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+fn is_vanished_file(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 pub fn collect_files(targets: &[PathBuf], config: &ScanConfig) -> Vec<PathBuf> {
@@ -116,8 +150,10 @@ fn collect_files_detailed(
             }
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
-                    result.errors += 1;
+                Err(error) => {
+                    if !error.io_error().is_some_and(is_not_found_error) {
+                        result.errors += 1;
+                    }
                     continue;
                 }
             };
@@ -130,6 +166,7 @@ fn collect_files_detailed(
             }
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
+                Err(error) if error.io_error().is_some_and(is_not_found_error) => continue,
                 Err(_) => {
                     result.errors += 1;
                     continue;
@@ -268,7 +305,7 @@ where
                 }
             }
             Err(error) => {
-                if !stopped {
+                if !stopped && !is_vanished_file(path) {
                     errors += 1;
                     on_event(ScanEvent::Warning {
                         path: Some(path.clone()),
@@ -437,7 +474,7 @@ where
                                     }
                                 }
                                 Err(error) => {
-                                    if !stopped {
+                                    if !stopped && !is_vanished_file(path) {
                                         errors.fetch_add(1, Ordering::Relaxed);
                                         let mut sink = sink
                                             .lock()
@@ -569,6 +606,44 @@ mod tests {
         };
         let files = collect_files(std::slice::from_ref(&keep), &small_config);
         assert!(files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_scan_excludes_match_dynamic_tmp_names() {
+        let config = ScanConfig::default().with_quick_scan_excludes();
+        assert!(is_excluded(
+            Path::new("/tmp/systemd-private-0123-ssh.service/file"),
+            &config
+        ));
+        assert!(is_excluded(Path::new("/tmp/snap-private-tmp"), &config));
+        assert!(is_excluded(Path::new("/tmp/snap-private-tmp/x"), &config));
+        assert!(is_excluded(Path::new("/tmp/clamav-abc.tmp"), &config));
+        assert!(!is_excluded(Path::new("/tmp/regular.txt"), &config));
+
+        let custom = ScanConfig {
+            exclude_paths: vec![PathBuf::from("/home/user/.cache")],
+            ..ScanConfig::default()
+        };
+        assert!(!is_excluded(Path::new("/home/user/.cache2/file"), &custom));
+    }
+
+    #[test]
+    fn vanished_file_predicate_ignores_only_not_found() {
+        let dir = work_dir("vanished");
+        let file = dir.join("gone.txt");
+        std::fs::write(&file, b"data").unwrap();
+        assert!(!is_vanished_file(&file));
+        std::fs::remove_file(&file).unwrap();
+        assert!(is_vanished_file(&file));
+        assert!(is_not_found_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "gone"
+        )));
+        assert!(!is_not_found_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

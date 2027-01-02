@@ -1,6 +1,6 @@
 use crate::types::{
-    AppSettings, EngineInfo, Language, QuarantineEntry, ScanConfig, ScanEvent, ScanReport,
-    UpdateOutcome, UpdateProgress,
+    ActiveScanInfo, AppSettings, EngineInfo, Language, QuarantineEntry, ScanConfig, ScanEvent,
+    ScanReport, UpdateOutcome, UpdateProgress,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,9 @@ pub enum ServerMessage {
     Scan {
         event: ScanEvent,
     },
+    ScanState {
+        scan: Option<ActiveScanInfo>,
+    },
     UpdateProgress {
         progress: UpdateProgress,
     },
@@ -200,7 +203,7 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AppSettings, Detection, ScanStatus};
+    use crate::types::{ActiveScanInfo, AppSettings, Detection, ScanStatus};
 
     #[test]
     fn request_roundtrip() {
@@ -288,6 +291,22 @@ mod tests {
                         signature: "Eicar-Test-Signature".to_string(),
                     },
                 },
+            },
+            ServerMessage::ScanState { scan: None },
+            ServerMessage::ScanState {
+                scan: Some(ActiveScanInfo {
+                    id: String::from("scan-1"),
+                    targets: vec![PathBuf::from("/tmp")],
+                    total_files: Some(10),
+                    done: 4,
+                    bytes: 1024,
+                    current: PathBuf::from("/tmp/file"),
+                    detections: vec![Detection {
+                        path: PathBuf::from("/tmp/eicar.com"),
+                        signature: "Eicar-Test-Signature".to_string(),
+                    }],
+                    errors: 1,
+                }),
             },
             ServerMessage::UpdateFinished {
                 result: Err("network down".to_string()),
