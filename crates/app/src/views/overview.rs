@@ -1,4 +1,4 @@
-use crate::app::{EngineState, RustyClamApp, ScanRuntime, UpdateState, database_is_stale};
+use crate::app::{EngineState, RustyClamApp, ScanRuntime, Screen, UpdateState, database_is_stale};
 use crate::format::format_count;
 use crate::gauge::{RingSpec, ring_gauge};
 use crate::i18n::{Strings, format as fmt};
@@ -15,6 +15,12 @@ struct Verdict {
     icon: Icon,
     color: Rgba,
     center: String,
+}
+
+struct LedgerEntry {
+    label: &'static str,
+    value: String,
+    color: Rgba,
 }
 
 fn update_progress_text(app: &RustyClamApp, s: &Strings) -> String {
@@ -164,29 +170,7 @@ fn verdict(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Verdict {
     }
 }
 
-fn legend_row(label: &'static str, value: String, color: Rgba, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(dot(color, 7.))
-        .child(
-            div()
-                .w(px(150.))
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.text_muted)
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(TEXT_SMALL))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .child(value),
-        )
-}
-
-fn render_legend(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Div {
+fn ledger_entries(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Vec<LedgerEntry> {
     let (engine_color, engine_value) = match &app.engine {
         EngineState::Loading { .. } => (theme.text_faint, app.loading_text(s)),
         EngineState::Ready(info) => (
@@ -196,7 +180,7 @@ fn render_legend(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Div {
                 &[("n", &format_count(info.signatures, app.settings.language))],
             ),
         ),
-        EngineState::Unavailable(_) => (theme.danger, s.ring_not_ready.to_string()),
+        EngineState::Unavailable(_) => (theme.danger, s.database_missing.to_string()),
     };
 
     let (last_color, last_value) = if app.is_scanning() {
@@ -229,100 +213,228 @@ fn render_legend(app: &RustyClamApp, s: &Strings, theme: &Theme) -> Div {
         (theme.text_faint, String::from("0"))
     };
 
-    let realtime_on = app.settings.realtime_protection;
-    let (realtime_color, realtime_value) = if realtime_on {
+    let (realtime_color, realtime_value) = if app.settings.realtime_protection {
         (theme.accent, s.status_enabled.to_string())
     } else {
         (theme.text_faint, s.status_disabled.to_string())
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .pt(px(6.))
-        .child(legend_row(s.ring_engine, engine_value, engine_color, theme))
-        .child(legend_row(s.ring_last_scan, last_value, last_color, theme))
-        .child(legend_row(
-            s.ring_quarantine,
-            quarantine_value,
-            quarantine_color,
-            theme,
-        ))
-        .child(legend_row(
-            s.section_realtime,
-            realtime_value,
-            realtime_color,
-            theme,
-        ))
+    let (helper_color, helper_value) = if app.system.helper_active {
+        (theme.accent, String::from("fanotify"))
+    } else {
+        (theme.text_faint, String::from("inotify"))
+    };
+
+    vec![
+        LedgerEntry {
+            label: s.ring_engine,
+            value: engine_value,
+            color: engine_color,
+        },
+        LedgerEntry {
+            label: s.ring_last_scan,
+            value: last_value,
+            color: last_color,
+        },
+        LedgerEntry {
+            label: s.ring_quarantine,
+            value: quarantine_value,
+            color: quarantine_color,
+        },
+        LedgerEntry {
+            label: s.section_realtime,
+            value: realtime_value,
+            color: realtime_color,
+        },
+        LedgerEntry {
+            label: s.ledger_helper,
+            value: helper_value,
+            color: helper_color,
+        },
+    ]
 }
 
-fn render_journal(app: &RustyClamApp, s: &Strings, theme: &Theme, layout: Layout) -> Div {
+fn render_ledger(entries: Vec<LedgerEntry>, theme: &Theme, layout: Layout) -> Div {
+    let columns = if layout.is_wide() {
+        5
+    } else if layout.is_compact() {
+        2
+    } else {
+        3
+    };
+    let mut rows = div().flex().flex_col().w_full();
+    for (row_index, chunk) in entries.chunks(columns).enumerate() {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .when(row_index > 0, |this| {
+                this.border_t_1().border_color(theme.border)
+            });
+        for (col_index, entry) in chunk.iter().enumerate() {
+            let cell = div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .px(px(16.))
+                .py(px(12.))
+                .when(col_index > 0, |this| {
+                    this.border_l_1().border_color(theme.border)
+                })
+                .child(
+                    div()
+                        .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
+                        .text_color(theme.text_muted)
+                        .child(entry.label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .min_w(px(0.))
+                        .child(dot(entry.color, 7.))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(px(18.))
+                                .text_color(theme.text)
+                                .child(entry.value.clone()),
+                        ),
+                );
+            row = row.child(cell);
+        }
+        rows = rows.child(row);
+    }
+    div()
+        .w_full()
+        .bg(theme.sunken)
+        .border_t_1()
+        .border_color(theme.border)
+        .child(rows)
+}
+
+fn render_journal(
+    app: &RustyClamApp,
+    s: &Strings,
+    theme: &Theme,
+    layout: Layout,
+    cx: &mut Context<RustyClamApp>,
+) -> Div {
     let compact = layout.is_compact();
-    let mut section = div()
+    let header = div()
         .flex()
-        .flex_col()
+        .items_center()
+        .justify_between()
         .gap(px(12.))
-        .child(section_label(s.events_title, theme));
-    if app.events.is_empty() {
-        section = section.child(
-            panel(theme).px(px(20.)).py(px(24.)).child(
-                div()
-                    .max_w(px(520.))
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.text_muted)
-                    .line_height(px(19.))
-                    .child(s.events_empty),
+        .px(px(20.))
+        .py(px(10.))
+        .border_b_1()
+        .border_color(theme.border)
+        .child(section_label(s.events_title, theme))
+        .child(
+            button(
+                app,
+                cx,
+                "overview-history-link",
+                s.events_history_link,
+                Some(Icon::History),
+                theme,
+                ButtonKind::Ghost,
+                ControlSize::Small,
+                true,
+            )
+            .on_click(
+                cx.listener(|app, _: &ClickEvent, _, cx| app.set_screen(Screen::History, cx)),
             ),
         );
-        return section;
-    }
-    let visible: Vec<_> = app
-        .events
-        .iter()
-        .take(if compact { 5 } else { 7 })
-        .cloned()
-        .collect();
-    let total = visible.len();
-    let mut rows = div().flex().flex_col();
-    for (index, item) in visible.iter().enumerate() {
-        let (category, text, fg, bg) = event_presentation(item, s, theme);
-        let mut row = div()
+
+    let body = if app.events.is_empty() {
+        div()
             .flex()
             .items_center()
             .gap(px(12.))
-            .min_h(px(42.))
-            .py(px(6.))
-            .when(index + 1 < total, |this| {
-                this.border_b_1().border_color(theme.border)
-            });
-        if !compact {
-            row = row.child(
-                div()
-                    .w(px(86.))
-                    .flex_none()
-                    .font_family(FONT_MONO)
-                    .text_size(px(TEXT_TINY))
-                    .text_color(theme.text_faint)
-                    .child(event_time(item)),
-            );
-        }
-        row = row
-            .child(div().flex_none().child(pill(category, fg, bg, false)))
+            .px(px(20.))
+            .py(px(22.))
+            .child(icon_badge(
+                Icon::History,
+                36.0,
+                17.0,
+                10.0,
+                theme.accent,
+                theme.accent_soft,
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_size(px(TEXT_SMALL))
-                    .text_color(theme.text)
-                    .child(text),
-            );
-        rows = rows.child(row);
-    }
-    section.child(panel(theme).px(px(20.)).py(px(2.)).child(rows))
+                    .text_color(theme.text_muted)
+                    .line_height(px(19.))
+                    .child(s.events_empty),
+            )
+    } else {
+        let visible: Vec<_> = app
+            .events
+            .iter()
+            .take(if compact { 5 } else { 7 })
+            .cloned()
+            .collect();
+        let total = visible.len();
+        let mut rows = div().flex().flex_col();
+        for (index, item) in visible.iter().enumerate() {
+            let (category, text, fg, bg) = event_presentation(item, s, theme);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .min_h(px(44.))
+                .px(px(20.))
+                .py(px(8.))
+                .when(index + 1 < total, |this| {
+                    this.border_b_1().border_color(theme.border)
+                });
+            if !compact {
+                row = row.child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(FONT_MONO)
+                        .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
+                        .text_color(theme.text_faint)
+                        .child(event_time(item)),
+                );
+            }
+            row = row
+                .child(div().flex_none().child(pill(category, fg, bg, false)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(TEXT_SMALL))
+                        .line_height(px(18.))
+                        .text_color(theme.text)
+                        .child(text),
+                );
+            rows = rows.child(row);
+        }
+        rows
+    };
+
+    panel(theme).overflow_hidden().child(header).child(body)
 }
 
 pub fn render_overview(
@@ -335,13 +447,14 @@ pub fn render_overview(
     let wide = layout.is_wide();
     let compact = layout.is_compact();
     let scan_state = verdict(app, s, theme);
+    let centered = !wide;
 
     let side = if wide {
-        250.0
+        252.0
     } else if compact {
-        178.0
+        176.0
     } else {
-        214.0
+        204.0
     };
 
     let loading_percent = match &app.engine {
@@ -353,7 +466,7 @@ pub fn render_overview(
             progress: 1.0,
             color: theme.accent,
             track: theme.track,
-            width: 7.0,
+            width: 8.0,
         },
         EngineState::Loading { .. } => RingSpec {
             progress: loading_percent
@@ -361,13 +474,13 @@ pub fn render_overview(
                 .unwrap_or(0.02),
             color: theme.accent,
             track: theme.track,
-            width: 7.0,
+            width: 8.0,
         },
         EngineState::Unavailable(_) => RingSpec {
             progress: 1.0,
             color: theme.danger,
             track: theme.track,
-            width: 7.0,
+            width: 8.0,
         },
     };
 
@@ -377,7 +490,7 @@ pub fn render_overview(
             progress,
             color: theme.accent,
             track: theme.track,
-            width: 6.0,
+            width: 7.0,
         }
     } else {
         match app.last_report() {
@@ -385,7 +498,7 @@ pub fn render_overview(
                 progress: 0.0,
                 color: theme.track,
                 track: theme.track,
-                width: 6.0,
+                width: 7.0,
             },
             Some(report) => RingSpec {
                 progress: 1.0,
@@ -395,7 +508,7 @@ pub fn render_overview(
                     ScanStatus::CompletedWithErrors | ScanStatus::Cancelled => theme.warning,
                 },
                 track: theme.track,
-                width: 6.0,
+                width: 7.0,
             },
         }
     };
@@ -408,7 +521,7 @@ pub fn render_overview(
         },
         color: theme.warning,
         track: theme.track,
-        width: 5.0,
+        width: 6.0,
     };
 
     let center_icon = if app.is_scanning()
@@ -418,35 +531,58 @@ pub fn render_overview(
         spinning(
             "overview-spinner",
             Icon::Refresh,
-            if compact { 28.0 } else { 34.0 },
+            if compact { 26.0 } else { 32.0 },
             scan_state.color,
         )
     } else {
         icon(
             scan_state.icon,
-            if compact { 28.0 } else { 34.0 },
+            if compact { 26.0 } else { 32.0 },
             scan_state.color,
         )
         .into_any_element()
     };
+    let plate = side * 0.44;
     let center = div()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(4.))
+        .justify_center()
+        .gap(px(3.))
+        .size(px(plate))
+        .rounded_full()
+        .bg(theme.surface_raised)
+        .border_1()
+        .border_color(theme.border)
         .child(center_icon)
         .child(
             div()
+                .max_w(px(plate - 8.))
+                .whitespace_nowrap()
+                .text_center()
                 .font_family(FONT_MONO)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(if compact { 14. } else { 16. }))
+                .text_size(px(if compact {
+                    11.5
+                } else if wide {
+                    14.
+                } else {
+                    13.
+                }))
+                .line_height(px(17.))
                 .text_color(theme.text_muted)
                 .child(scan_state.center.clone()),
         );
 
     let gauge = ring_gauge(side, [engine_ring, last_ring, quarantine_ring], center);
 
-    let mut actions = div().flex().items_center().gap(px(10.)).pt(px(6.));
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .pt(px(4.))
+        .flex_wrap()
+        .when(centered, |this| this.justify_center());
     if app.is_scanning() {
         let cancelling = app.is_cancelling();
         actions = actions.child(
@@ -508,87 +644,126 @@ pub fn render_overview(
         ));
     }
 
+    if !app.is_scanning() && !app.is_updating() {
+        if matches!(app.engine, EngineState::Unavailable(_)) {
+            actions = actions.child(
+                button(
+                    app,
+                    cx,
+                    "overview-secondary",
+                    s.overview_action_settings,
+                    Some(Icon::Settings),
+                    theme,
+                    ButtonKind::Secondary,
+                    ControlSize::Normal,
+                    true,
+                )
+                .on_click(
+                    cx.listener(|app, _: &ClickEvent, _, cx| app.set_screen(Screen::Settings, cx)),
+                ),
+            );
+        } else if app.engine_ready() {
+            let threats = app
+                .last_report()
+                .is_some_and(|report| report.status == ScanStatus::ThreatsFound);
+            let (label, icon_name, screen) = if threats && !app.quarantine_entries.is_empty() {
+                (
+                    s.overview_action_quarantine,
+                    Icon::Quarantine,
+                    Screen::Quarantine,
+                )
+            } else {
+                (s.overview_action_scope, Icon::Folder, Screen::Scan)
+            };
+            actions = actions.child(
+                button(
+                    app,
+                    cx,
+                    "overview-secondary",
+                    label,
+                    Some(icon_name),
+                    theme,
+                    ButtonKind::Secondary,
+                    ControlSize::Normal,
+                    true,
+                )
+                .on_click(
+                    cx.listener(move |app, _: &ClickEvent, _, cx| app.set_screen(screen, cx)),
+                ),
+            );
+        }
+    }
+
     let mut text_column = div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(10.))
         .min_w(px(0.))
-        .w_full()
-        .when(wide, |this| this.flex_1())
-        .items_start()
+        .when(wide, |this| this.flex_1().items_start())
+        .when(centered, |this| this.items_center())
         .child(
             div()
                 .text_size(px(if compact { 24. } else { TEXT_DISPLAY }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px(if compact { 30. } else { 38. }))
                 .text_color(theme.text)
+                .when(centered, |this| this.text_center())
                 .child(scan_state.title),
         )
         .child(
             div()
-                .max_w(px(560.))
+                .max_w(px(540.))
                 .text_size(px(TEXT_BODY))
                 .text_color(theme.text_muted)
                 .line_height(px(21.))
+                .when(centered, |this| this.text_center())
                 .child(scan_state.subtitle.clone()),
         )
         .child(actions)
         .child(
             div()
-                .pt(px(2.))
-                .max_w(px(520.))
+                .max_w(px(540.))
                 .text_size(px(TEXT_TINY))
                 .text_color(theme.text_faint)
                 .line_height(px(16.))
+                .when(centered, |this| this.text_center())
                 .child(s.quick_scan_hint),
-        )
-        .child(render_legend(app, s, theme));
-    let (helper_text, helper_color) = if app.system.helper_active {
-        (s.helper_active_label, theme.accent)
-    } else {
-        (s.helper_inactive_label, theme.text_faint)
-    };
-    text_column = text_column.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(dot(helper_color, 7.))
-            .child(
-                div()
-                    .text_size(px(TEXT_TINY))
-                    .text_color(theme.text_muted)
-                    .child(helper_text),
-            ),
-    );
+        );
     if matches!(app.engine, EngineState::Loading { .. }) {
         text_column = text_column.child(
             div()
-                .pt(px(2.))
-                .max_w(px(520.))
+                .max_w(px(540.))
                 .text_size(px(TEXT_TINY))
                 .text_color(theme.text_faint)
                 .line_height(px(16.))
+                .when(centered, |this| this.text_center())
                 .child(s.engine_first_load_hint),
         );
     }
 
-    let hero = div()
+    let hero_top = div()
         .flex()
-        .items_center()
-        .gap(px(if wide {
-            48.
-        } else if compact {
-            18.
-        } else {
-            32.
-        }))
         .flex_col()
+        .items_center()
+        .gap(px(if compact {
+            16.
+        } else if wide {
+            44.
+        } else {
+            24.
+        }))
+        .px(px(if compact { 20. } else { 28. }))
+        .py(px(if compact { 22. } else { 28. }))
         .when(wide, |this| this.flex_row())
         .child(gauge)
         .child(text_column);
 
-    let mut page = div().flex().flex_col().gap(px(26.)).child(
+    let hero = panel(theme)
+        .overflow_hidden()
+        .child(hero_top)
+        .child(render_ledger(ledger_entries(app, s, theme), theme, layout));
+
+    let mut page = div().flex().flex_col().gap(px(20.)).child(
         div()
             .text_size(px(TEXT_TITLE))
             .font_weight(FontWeight::SEMIBOLD)
@@ -596,24 +771,55 @@ pub fn render_overview(
             .text_color(theme.text)
             .child(s.overview_title),
     );
+
     if app.engine_ready() && database_is_stale(&app.system) {
+        let updating = app.is_updating();
         page = page.child(
-            panel(theme)
-                .border_color(theme.warning)
-                .px(px(16.))
-                .py(px(12.))
+            div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(icon(Icon::Alert, 18.0, theme.warning))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(theme.warning_soft)
+                .border_1()
+                .border_color(theme.warning)
+                .child(icon(Icon::Alert, 16.0, theme.warning))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(TEXT_SMALL))
-                        .text_color(theme.warning)
+                        .line_height(px(18.))
+                        .text_color(theme.text)
                         .child(s.database_stale_warning),
+                )
+                .child(
+                    button(
+                        app,
+                        cx,
+                        "overview-update-bases",
+                        if updating {
+                            s.updating_button
+                        } else {
+                            s.update_button
+                        },
+                        Some(Icon::Refresh),
+                        theme,
+                        ButtonKind::Secondary,
+                        ControlSize::Small,
+                        !updating,
+                    )
+                    .when(!updating, |this| {
+                        this.on_click(
+                            cx.listener(|app, _: &ClickEvent, _, cx| app.start_update(cx)),
+                        )
+                    }),
                 ),
         );
     }
+
     page.child(hero)
-        .child(render_journal(app, s, theme, layout))
+        .child(render_journal(app, s, theme, layout, cx))
 }

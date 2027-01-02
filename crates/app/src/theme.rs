@@ -4,23 +4,32 @@ use rustyclam_protocol::types::ThemeMode;
 pub const FONT_SANS: &str = "IBM Plex Sans";
 pub const FONT_MONO: &str = "IBM Plex Mono";
 
-pub const TEXT_DISPLAY: f32 = 30.0;
+pub const TEXT_DISPLAY: f32 = 32.0;
 pub const TEXT_TITLE: f32 = 24.0;
-pub const TEXT_SECTION: f32 = 16.0;
+pub const TEXT_HEADING: f32 = 18.0;
+pub const TEXT_SECTION: f32 = 15.0;
 pub const TEXT_BODY: f32 = 14.0;
 pub const TEXT_SMALL: f32 = 12.5;
 pub const TEXT_TINY: f32 = 11.0;
+pub const TEXT_STAT: f32 = 22.0;
 
-pub const RADIUS_CONTROL: f32 = 8.0;
-pub const RADIUS_PANEL: f32 = 14.0;
+pub const RADIUS_CONTROL: f32 = 9.0;
+pub const RADIUS_ROW: f32 = 10.0;
+pub const RADIUS_PANEL: f32 = 16.0;
 pub const RADIUS_DIALOG: f32 = 16.0;
 
+/// "Sea salt / night watch" palette.
+///
+/// Light mode reads like cool sea-salt paper with deep harbor-teal ink; dark
+/// mode is the night watch: deep water surfaces with a brighter sea-glass
+/// accent. The sidebar stays dark teal in both themes.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub bg: Rgba,
-    pub bg_alt: Rgba,
     pub surface: Rgba,
     pub surface_raised: Rgba,
+    pub sunken: Rgba,
+    pub hover: Rgba,
     pub border: Rgba,
     pub border_strong: Rgba,
     pub text: Rgba,
@@ -36,82 +45,94 @@ pub struct Theme {
     pub warning: Rgba,
     pub warning_soft: Rgba,
     pub success: Rgba,
+    pub success_soft: Rgba,
     pub sidebar_bg: Rgba,
     pub sidebar_text: Rgba,
     pub sidebar_muted: Rgba,
     pub sidebar_active: Rgba,
+    pub sidebar_hover: Rgba,
     pub sidebar_accent: Rgba,
     pub sidebar_danger: Rgba,
     pub sidebar_border: Rgba,
     pub overlay: Rgba,
     pub track: Rgba,
+    /// Off-state toggle knob.
+    pub knob: Rgba,
 }
 
 pub fn light() -> &'static Theme {
     static THEME: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
     THEME.get_or_init(|| Theme {
-        bg: rgb(0xEDF1EE),
-        bg_alt: rgb(0xE6ECE8),
+        bg: rgb(0xEDF2EF),
         surface: rgb(0xF8FAF9),
         surface_raised: rgb(0xFFFFFF),
-        border: rgb(0xD6DFDB),
-        border_strong: rgb(0xBFCBC6),
-        text: rgb(0x14211F),
-        text_muted: rgb(0x52625E),
-        text_faint: rgb(0x7C8B87),
-        accent: rgb(0x0F5C63),
-        accent_hover: rgb(0x0B4A50),
-        accent_soft: rgba(0x0F5C631A),
-        on_accent: rgb(0xF5FAF8),
-        danger: rgb(0xC63D24),
-        danger_hover: rgb(0xA8321C),
-        danger_soft: rgba(0xC63D241A),
-        warning: rgb(0x9A6710),
+        sunken: rgb(0xE8EFEB),
+        hover: rgba(0x0E5A6112),
+        border: rgb(0xD5DFDA),
+        border_strong: rgb(0xB9C8C2),
+        text: rgb(0x12201E),
+        text_muted: rgb(0x4F605C),
+        text_faint: rgb(0x5F726D),
+        accent: rgb(0x0E5A61),
+        accent_hover: rgb(0x0A484E),
+        accent_soft: rgba(0x0E5A611C),
+        on_accent: rgb(0xF4FAF8),
+        danger: rgb(0xBC3A22),
+        danger_hover: rgb(0x9E2D18),
+        danger_soft: rgba(0xBC3A221C),
+        warning: rgb(0x8F5E0B),
         warning_soft: rgba(0xB07A1E24),
-        success: rgb(0x2A7F62),
-        sidebar_bg: rgb(0x0F3F45),
-        sidebar_text: rgb(0xE8F0EE),
-        sidebar_muted: rgb(0x9FB8B4),
-        sidebar_active: rgba(0xFFFFFF1A),
-        sidebar_accent: rgb(0x7FD1CB),
-        sidebar_danger: rgb(0xFF9A82),
+        success: rgb(0x236F55),
+        success_soft: rgba(0x236F551A),
+        sidebar_bg: rgb(0x0C363C),
+        sidebar_text: rgb(0xEAF2F0),
+        sidebar_muted: rgb(0x9DB7B3),
+        sidebar_active: rgba(0xFFFFFF1C),
+        sidebar_hover: rgba(0xFFFFFF0F),
+        sidebar_accent: rgb(0x86D6CF),
+        sidebar_danger: rgb(0xFF9B84),
         sidebar_border: rgba(0xFFFFFF14),
-        overlay: rgba(0x0A1414A6),
-        track: rgb(0xDCE4E0),
+        overlay: rgba(0x081414A6),
+        track: rgb(0xD7E1DC),
+        knob: rgb(0xFFFFFF),
     })
 }
 
 pub fn dark() -> &'static Theme {
     static THEME: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
     THEME.get_or_init(|| Theme {
-        bg: rgb(0x0F191B),
-        bg_alt: rgb(0x0C1517),
-        surface: rgb(0x152428),
-        surface_raised: rgb(0x1A2C31),
-        border: rgb(0x22383D),
-        border_strong: rgb(0x2F4B52),
-        text: rgb(0xE4ECE9),
-        text_muted: rgb(0x93A8A4),
-        text_faint: rgb(0x6C827E),
-        accent: rgb(0x4FA8A3),
-        accent_hover: rgb(0x63BAB5),
-        accent_soft: rgba(0x4FA8A324),
-        on_accent: rgb(0x08191B),
-        danger: rgb(0xE4694F),
-        danger_hover: rgb(0xF07C63),
-        danger_soft: rgba(0xE4694F29),
-        warning: rgb(0xD3A44A),
-        warning_soft: rgba(0xD3A44A29),
-        success: rgb(0x4FA88A),
-        sidebar_bg: rgb(0x0A2B30),
-        sidebar_text: rgb(0xE4F0EE),
-        sidebar_muted: rgb(0x8FAFAB),
-        sidebar_active: rgba(0xFFFFFF14),
-        sidebar_accent: rgb(0x7FD1CB),
-        sidebar_danger: rgb(0xF0927B),
-        sidebar_border: rgba(0xFFFFFF0F),
-        overlay: rgba(0x00000080),
-        track: rgb(0x1F3439),
+        bg: rgb(0x0C1719),
+        surface: rgb(0x122226),
+        surface_raised: rgb(0x172C31),
+        sunken: rgb(0x0E1C1F),
+        hover: rgba(0x7FD1CB12),
+        border: rgb(0x20383E),
+        border_strong: rgb(0x2E4C54),
+        text: rgb(0xE6EFEC),
+        text_muted: rgb(0x95ABA7),
+        text_faint: rgb(0x7C938F),
+        accent: rgb(0x55AEA9),
+        accent_hover: rgb(0x6BC3BE),
+        accent_soft: rgba(0x55AEA924),
+        on_accent: rgb(0x06181A),
+        danger: rgb(0xEC765C),
+        danger_hover: rgb(0xF58C76),
+        danger_soft: rgba(0xEC765C24),
+        warning: rgb(0xD6A84F),
+        warning_soft: rgba(0xD6A84F24),
+        success: rgb(0x5FB597),
+        success_soft: rgba(0x5FB59724),
+        sidebar_bg: rgb(0x08272C),
+        sidebar_text: rgb(0xE6F1EF),
+        sidebar_muted: rgb(0x8EACA8),
+        sidebar_active: rgba(0xFFFFFF17),
+        sidebar_hover: rgba(0xFFFFFF0D),
+        sidebar_accent: rgb(0x86D6CF),
+        sidebar_danger: rgb(0xF59A84),
+        sidebar_border: rgba(0xFFFFFF10),
+        overlay: rgba(0x00000099),
+        track: rgb(0x1D3338),
+        knob: rgb(0xD7E4E1),
     })
 }
 

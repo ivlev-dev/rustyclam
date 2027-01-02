@@ -1,4 +1,4 @@
-use crate::app::{EngineState, RustyClamApp, ScanRunning, ScanRuntime, ScanScope};
+use crate::app::{EngineState, RustyClamApp, ScanRunning, ScanRuntime, ScanScope, Screen};
 use crate::format::{compact_path, file_name, format_bytes, format_duration};
 use crate::i18n::{Strings, format as fmt};
 use crate::icons::{Icon, icon, spinning};
@@ -7,87 +7,122 @@ use crate::theme::*;
 use crate::views::Layout;
 use crate::widgets::*;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, IntoElement, SharedString, Stateful, div, prelude::*, px,
-    relative,
+    ClickEvent, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, relative,
 };
 use rustyclam_protocol::types::{Detection, Language, ScanReport, ScanStatus};
 
-fn radio_mark(selected: bool, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(16.))
-        .rounded_full()
-        .border_1()
-        .border_color(if selected {
-            theme.accent
-        } else {
-            theme.border_strong
-        })
-        .when(selected, |this| {
-            this.child(div().size(px(8.)).rounded_full().bg(theme.accent))
-        })
-}
-
 #[allow(clippy::too_many_arguments)]
-fn scope_option(
+fn scope_card(
+    app: &RustyClamApp,
+    cx: &mut Context<RustyClamApp>,
     id: &'static str,
     scope: ScanScope,
     selected: bool,
     title: &'static str,
     description: &'static str,
+    icon_name: Icon,
     theme: &Theme,
     locked: bool,
-    cx: &mut Context<RustyClamApp>,
 ) -> Stateful<Div> {
+    let row_id = SharedString::from(format!("scope-{id}"));
+    let hovered = !selected && !locked && app.is_hovered(&row_id);
+    let id_hover = row_id.clone();
     div()
-        .id(id)
+        .id(row_id)
+        .relative()
         .flex()
         .items_center()
         .gap(px(12.))
-        .p(px(12.))
-        .rounded(px(10.))
+        .p(px(14.))
+        .rounded(px(14.))
         .border_1()
-        .border_color(if selected { theme.accent } else { theme.border })
+        .border_color(if selected {
+            theme.accent
+        } else if hovered {
+            theme.border_strong
+        } else {
+            theme.border
+        })
         .bg(if selected {
             theme.accent_soft
         } else {
             theme.surface
         })
-        .when(!selected && !locked, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.border_color(theme.border_strong))
-        })
-        .when(locked, |this| this.opacity(0.65))
+        .when(selected, |this| this.shadow_xs())
+        .when(!locked, |this| this.cursor_pointer())
+        .when(locked, |this| this.opacity(0.7))
+        .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
+            app.set_hovered(id_hover.clone(), *is_hovered, cx);
+        }))
         .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.set_scan_scope(scope, cx)))
-        .child(radio_mark(selected, theme))
+        .child(icon_badge(
+            icon_name,
+            38.0,
+            19.0,
+            10.0,
+            if selected {
+                theme.accent
+            } else {
+                theme.text_muted
+            },
+            if selected {
+                theme.surface_raised
+            } else {
+                theme.sunken
+            },
+        ))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(3.))
+                .flex_1()
+                .min_w(px(0.))
                 .child(
                     div()
                         .text_size(px(TEXT_BODY))
                         .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(20.))
                         .text_color(theme.text)
                         .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(16.))
                         .text_color(theme.text_muted)
                         .child(description),
                 ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(20.))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                })
+                .bg(if selected {
+                    theme.accent
+                } else {
+                    theme.surface_raised
+                })
+                .when(selected, |this| {
+                    this.child(icon(Icon::Check, 12.0, theme.on_accent))
+                }),
         )
 }
 
 fn progress_bar(fraction: f32, theme: &Theme) -> Div {
     div()
         .w_full()
-        .h(px(6.))
+        .h(px(8.))
         .rounded_full()
         .bg(theme.track)
         .overflow_hidden()
@@ -96,8 +131,42 @@ fn progress_bar(fraction: f32, theme: &Theme) -> Div {
                 .h_full()
                 .rounded_full()
                 .bg(theme.accent)
-                .w(relative(fraction.clamp(0.015, 1.0))),
+                .w(relative(fraction.clamp(0.02, 1.0))),
         )
+}
+
+fn metrics_strip(items: &[(&'static str, String, gpui::Rgba)], theme: &Theme) -> Div {
+    let mut row = div().flex().flex_wrap();
+    for (index, (label, value, color)) in items.iter().enumerate() {
+        let cell = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .py(px(2.))
+            .pr(px(22.))
+            .min_w(px(104.))
+            .when(index > 0, |this| {
+                this.border_l_1().border_color(theme.border).pl(px(22.))
+            })
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(TEXT_STAT))
+                    .line_height(px(26.))
+                    .text_color(*color)
+                    .child(value.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_TINY))
+                    .line_height(px(15.))
+                    .text_color(theme.text_faint)
+                    .child(*label),
+            );
+        row = row.child(cell);
+    }
+    row
 }
 
 fn detection_row(
@@ -114,18 +183,15 @@ fn detection_row(
         .flex()
         .items_center()
         .gap(px(12.))
-        .py(px(10.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(32.))
-                .rounded(px(9.))
-                .bg(theme.danger_soft)
-                .child(icon(Icon::Alert, 16.0, theme.danger)),
-        )
+        .py(px(12.))
+        .child(icon_badge(
+            Icon::Alert,
+            34.0,
+            17.0,
+            10.0,
+            theme.danger,
+            theme.danger_soft,
+        ))
         .child(
             div()
                 .flex_1()
@@ -140,6 +206,7 @@ fn detection_row(
                         .text_ellipsis()
                         .text_size(px(TEXT_BODY))
                         .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(20.))
                         .text_color(theme.text)
                         .child(file_name(&detection.path)),
                 )
@@ -150,6 +217,7 @@ fn detection_row(
                         .text_ellipsis()
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
                         .text_color(theme.text_faint)
                         .child(compact_path(&detection.path, if compact { 44 } else { 92 })),
                 )
@@ -160,6 +228,7 @@ fn detection_row(
                         .text_ellipsis()
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
                         .text_color(theme.danger)
                         .child(detection.signature.clone()),
                 ),
@@ -192,47 +261,60 @@ fn detections_block(
     cx: &mut Context<RustyClamApp>,
 ) -> Div {
     let compact = layout.is_compact();
-    let mut block = div().flex().flex_col().gap(px(8.)).child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(section_label(s.scan_detections_title, theme))
-            .when(detections.len() > 1, |this| {
-                this.child(
-                    button(
-                        app,
-                        cx,
-                        SharedString::from(format!("quarantine-all-{scan_id}")),
-                        s.quarantine_all,
-                        None,
-                        theme,
-                        ButtonKind::DangerGhost,
-                        ControlSize::Small,
-                        true,
-                    )
-                    .on_click(cx.listener(
-                        move |app, _: &ClickEvent, _, cx| {
-                            let detections = current_detections(app);
-                            app.ask_quarantine_all(detections, cx);
-                        },
-                    )),
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(section_label(s.scan_detections_title, theme))
+                .child(pill(
+                    detections.len().to_string(),
+                    theme.danger,
+                    theme.danger_soft,
+                    false,
+                )),
+        )
+        .when(detections.len() > 1, |this| {
+            this.child(
+                button(
+                    app,
+                    cx,
+                    SharedString::from(format!("quarantine-all-{scan_id}")),
+                    s.quarantine_all,
+                    None,
+                    theme,
+                    ButtonKind::DangerGhost,
+                    ControlSize::Small,
+                    true,
                 )
-            }),
-    );
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    let detections = current_detections(app);
+                    app.ask_quarantine_all(detections, cx);
+                })),
+            )
+        });
     let total = detections.len();
     let mut rows = div().flex().flex_col();
     for (index, detection) in detections.iter().enumerate() {
-        rows = rows.child(
-            detection_row(app, index, detection, theme, s, compact, cx)
-                .when(index + 1 < total, |this| {
-                    this.border_b_1().border_color(theme.border)
-                }),
-        );
+        let row = div()
+            .px(px(18.))
+            .when(index + 1 < total, |this| {
+                this.border_b_1().border_color(theme.border)
+            })
+            .child(detection_row(app, index, detection, theme, s, compact, cx));
+        rows = rows.child(row);
     }
-    block = block.child(panel(theme).px(px(18.)).py(px(2.)).child(rows));
-    block
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(header)
+        .child(panel(theme).overflow_hidden().child(rows))
 }
 
 fn current_detections(app: &RustyClamApp) -> Vec<Detection> {
@@ -241,34 +323,6 @@ fn current_detections(app: &RustyClamApp) -> Vec<Detection> {
         ScanRuntime::Finished(report) => report.detections.clone(),
         _ => Vec::new(),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stats_row(
-    files: u64,
-    threats: usize,
-    errors: u64,
-    elapsed_ms: u64,
-    language: Language,
-    s: &Strings,
-    theme: &Theme,
-    compact: bool,
-) -> Div {
-    let mut row = div()
-        .flex()
-        .items_center()
-        .gap(px(if compact { 20. } else { 32. }))
-        .flex_wrap();
-    row = row
-        .child(stat_block(s.scan_stat_files, files.to_string(), theme))
-        .child(stat_block(s.scan_stat_threats, threats.to_string(), theme))
-        .child(stat_block(s.scan_stat_errors, errors.to_string(), theme))
-        .child(stat_block(
-            s.scan_stat_elapsed,
-            format_duration(elapsed_ms, language),
-            theme,
-        ));
-    row
 }
 
 fn render_running(
@@ -286,6 +340,12 @@ fn render_running(
     } else {
         run.done as f32 / run.total as f32
     };
+    let cancelling = app.is_cancelling();
+    let percent = format!("{}%", (fraction * 100.0).round() as i64);
+    let scope_label = match app.scan_scope {
+        ScanScope::Quick => s.scope_quick,
+        ScanScope::Custom => s.scope_custom,
+    };
     let mut body = div()
         .flex()
         .flex_col()
@@ -296,31 +356,93 @@ fn render_running(
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(section_label(s.scan_progress_title, theme))
+                .flex_wrap()
                 .child(
                     div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(theme.text_muted)
-                        .child(fmt(
-                            s.scan_progress_counts,
-                            &[
-                                ("done", &run.done.to_string()),
-                                ("total", &run.total.to_string()),
-                            ],
-                        )),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(section_label(s.scan_progress_title, theme))
+                        .child(pill(scope_label, theme.accent, theme.accent_soft, false)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(20.))
+                                .line_height(px(24.))
+                                .text_color(theme.accent)
+                                .child(percent),
+                        )
+                        .child(
+                            button(
+                                app,
+                                cx,
+                                "scan-stop",
+                                if cancelling {
+                                    s.stopping_scan
+                                } else {
+                                    s.stop_scan
+                                },
+                                Some(Icon::Stop),
+                                theme,
+                                ButtonKind::Secondary,
+                                ControlSize::Small,
+                                !cancelling,
+                            )
+                            .on_click(
+                                cx.listener(|app, _: &ClickEvent, _, cx| app.cancel_scan(cx)),
+                            ),
+                        ),
                 ),
         )
         .child(progress_bar(fraction, theme))
-        .child(stats_row(
-            run.done,
-            run.detections.len(),
-            run.errors,
-            run.started_at.elapsed().as_millis() as u64,
-            language,
-            s,
+        .child(
+            div()
+                .text_size(px(TEXT_SMALL))
+                .line_height(px(18.))
+                .text_color(theme.text_muted)
+                .child(fmt(
+                    s.scan_progress_counts,
+                    &[
+                        ("done", &run.done.to_string()),
+                        ("total", &run.total.to_string()),
+                    ],
+                )),
+        )
+        .child(metrics_strip(
+            &[
+                (s.scan_stat_files, run.done.to_string(), theme.text),
+                (
+                    s.scan_stat_threats,
+                    run.detections.len().to_string(),
+                    if run.detections.is_empty() {
+                        theme.text
+                    } else {
+                        theme.danger
+                    },
+                ),
+                (
+                    s.scan_stat_errors,
+                    run.errors.to_string(),
+                    if run.errors > 0 {
+                        theme.warning
+                    } else {
+                        theme.text
+                    },
+                ),
+                (
+                    s.scan_stat_elapsed,
+                    format_duration(run.started_at.elapsed().as_millis() as u64, language),
+                    theme.text,
+                ),
+            ],
             theme,
-            compact,
         ));
     if !run.current.as_os_str().is_empty() {
         body = body.child(
@@ -328,10 +450,16 @@ fn render_running(
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .pt(px(2.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(10.))
+                .bg(theme.sunken)
+                .border_1()
+                .border_color(theme.border)
                 .child(
                     div()
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
                         .text_color(theme.text_faint)
                         .child(s.scan_progress_current),
                 )
@@ -342,16 +470,40 @@ fn render_running(
                         .text_ellipsis()
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(16.))
                         .text_color(theme.text_muted)
                         .child(compact_path(&run.current, if compact { 48 } else { 96 })),
                 ),
         );
     }
-    let mut page = div()
-        .flex()
-        .flex_col()
-        .gap(px(18.))
-        .child(panel(theme).px(px(20.)).py(px(18.)).child(body));
+    if cancelling {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(spinning(
+                    "scan-stopping-spinner",
+                    Icon::Refresh,
+                    14.0,
+                    theme.warning,
+                ))
+                .child(
+                    div()
+                        .text_size(px(TEXT_TINY))
+                        .line_height(px(16.))
+                        .text_color(theme.warning)
+                        .child(s.scan_stopping_hint),
+                ),
+        );
+    }
+    let mut page = div().flex().flex_col().gap(px(18.)).child(
+        panel(theme)
+            .overflow_hidden()
+            .px(px(20.))
+            .py(px(18.))
+            .child(body),
+    );
     if !run.detections.is_empty() {
         page = page.child(detections_block(
             app,
@@ -375,15 +527,20 @@ fn render_finished(
     layout: Layout,
     cx: &mut Context<RustyClamApp>,
 ) -> Div {
-    let compact = layout.is_compact();
-    let (text, color, icon_name) = match report.status {
-        ScanStatus::Clean => (s.scan_done_clean.to_string(), theme.accent, Icon::Check),
+    let (text, color, soft, icon_name) = match report.status {
+        ScanStatus::Clean => (
+            s.scan_done_clean.to_string(),
+            theme.accent,
+            theme.accent_soft,
+            Icon::Check,
+        ),
         ScanStatus::ThreatsFound => (
             fmt(
                 s.scan_done_threats,
                 &[("n", &report.detections.len().to_string())],
             ),
             theme.danger,
+            theme.danger_soft,
             Icon::Alert,
         ),
         ScanStatus::CompletedWithErrors => (
@@ -395,6 +552,7 @@ fn render_finished(
                 ],
             ),
             theme.warning,
+            theme.warning_soft,
             Icon::Alert,
         ),
         ScanStatus::Cancelled => (
@@ -403,57 +561,92 @@ fn render_finished(
                 &[("n", &report.files_scanned.to_string())],
             ),
             theme.warning,
+            theme.warning_soft,
             Icon::Info,
         ),
         ScanStatus::Failed => (
             s.overview_status_failed.to_string(),
             theme.danger,
+            theme.danger_soft,
             Icon::Alert,
         ),
     };
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(icon(icon_name, 20.0, color))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(TEXT_SECTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(text),
-                ),
-        )
-        .child(stats_row(
-            report.files_scanned,
-            report.detections.len(),
-            report.errors,
-            report.duration_ms,
-            language,
-            s,
-            theme,
-            compact,
-        ));
+    let mut body = div().flex().flex_col().gap(px(12.)).child(metrics_strip(
+        &[
+            (
+                s.scan_stat_files,
+                report.files_scanned.to_string(),
+                theme.text,
+            ),
+            (
+                s.scan_stat_threats,
+                report.detections.len().to_string(),
+                if report.detections.is_empty() {
+                    theme.text
+                } else {
+                    theme.danger
+                },
+            ),
+            (
+                s.scan_stat_errors,
+                report.errors.to_string(),
+                if report.errors > 0 {
+                    theme.warning
+                } else {
+                    theme.text
+                },
+            ),
+            (
+                s.scan_stat_elapsed,
+                format_duration(report.duration_ms, language),
+                theme.text,
+            ),
+        ],
+        theme,
+    ));
     if report.files_scanned > 0 {
         body = body.child(
             div()
                 .font_family(FONT_MONO)
                 .text_size(px(TEXT_TINY))
+                .line_height(px(15.))
                 .text_color(theme.text_faint)
                 .child(format_bytes(report.bytes_scanned, language)),
         );
     }
-    let mut page = div()
+    let header = div()
         .flex()
-        .flex_col()
-        .gap(px(18.))
-        .child(panel(theme).px(px(20.)).py(px(18.)).child(body));
+        .items_center()
+        .gap(px(12.))
+        .px(px(20.))
+        .py(px(14.))
+        .bg(soft)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(icon_badge(
+            icon_name,
+            34.0,
+            18.0,
+            10.0,
+            color,
+            theme.surface_raised,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(TEXT_SECTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(20.))
+                .text_color(theme.text)
+                .child(text),
+        );
+    let mut page = div().flex().flex_col().gap(px(18.)).child(
+        panel(theme)
+            .overflow_hidden()
+            .child(header)
+            .child(div().px(px(20.)).py(px(16.)).child(body)),
+    );
     if !report.detections.is_empty() {
         page = page.child(detections_block(
             app,
@@ -468,7 +661,7 @@ fn render_finished(
     page
 }
 
-pub fn render_scan(
+fn targets_block(
     app: &RustyClamApp,
     theme: &Theme,
     s: &Strings,
@@ -476,84 +669,131 @@ pub fn render_scan(
     cx: &mut Context<RustyClamApp>,
 ) -> Div {
     let compact = layout.is_compact();
-    let scanning = app.is_scanning();
-    let locked = scanning;
-    let language = app.settings.language;
-
-    let mut page = div().flex().flex_col().gap(px(22.)).child(screen_header(
-        s.scan_title,
-        s.scan_subtitle,
-        theme,
-    ));
-
-    let mut scope_block = div().flex().flex_col().gap(px(8.));
-    scope_block = scope_block
-        .child(scope_option(
-            "scan-scope-quick",
-            ScanScope::Quick,
-            app.scan_scope == ScanScope::Quick,
-            s.scope_quick,
-            s.scope_quick_desc,
-            theme,
-            locked,
-            cx,
-        ))
-        .child(scope_option(
-            "scan-scope-custom",
-            ScanScope::Custom,
-            app.scan_scope == ScanScope::Custom,
-            s.scope_custom,
-            s.scope_custom_desc,
-            theme,
-            locked,
-            cx,
-        ));
-    page = page.child(scope_block);
-
-    let targets_block = match app.scan_scope {
+    match app.scan_scope {
         ScanScope::Quick => {
             let paths = app.quick_scan_paths();
+            let columns = if compact { 1 } else { 2 };
             let mut list = div().flex().flex_col().gap(px(8.));
-            for path in paths {
-                list = list.child(
+            for chunk in paths.chunks(columns) {
+                let mut row = div().flex().flex_row().gap(px(16.));
+                for path in chunk {
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(Icon::Folder, 14.0, theme.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(TEXT_TINY))
+                                    .line_height(px(16.))
+                                    .text_color(theme.text_muted)
+                                    .child(compact_path(path, if compact { 42 } else { 56 })),
+                            ),
+                    );
+                }
+                list = list.child(row);
+            }
+            panel(theme)
+                .overflow_hidden()
+                .child(
+                    div().px(px(16.)).pt(px(12.)).pb(px(8.)).child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(18.))
+                            .text_color(theme.text)
+                            .child(s.targets_title),
+                    ),
+                )
+                .child(div().px(px(16.)).pb(px(12.)).child(list))
+        }
+        ScanScope::Custom => {
+            let header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .flex_wrap()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(8.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(18.))
+                        .text_color(theme.text)
+                        .child(s.targets_title),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .child(icon(Icon::Folder, 15.0, theme.accent))
+                        .gap(px(8.))
                         .child(
-                            div()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .font_family(FONT_MONO)
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(theme.text_muted)
-                                .child(compact_path(&path, if compact { 48 } else { 90 })),
+                            button(
+                                app,
+                                cx,
+                                "scan-add-folder",
+                                s.add_folder,
+                                Some(Icon::FolderPlus),
+                                theme,
+                                ButtonKind::Secondary,
+                                ControlSize::Small,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |app, _: &ClickEvent, _, cx| {
+                                    app.open_picker(PickerPurpose::ScanFolder, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            button(
+                                app,
+                                cx,
+                                "scan-add-file",
+                                s.add_file,
+                                Some(Icon::File),
+                                theme,
+                                ButtonKind::Secondary,
+                                ControlSize::Small,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |app, _: &ClickEvent, _, cx| {
+                                    app.open_picker(PickerPurpose::ScanFile, cx)
+                                },
+                            )),
                         ),
                 );
-            }
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(TEXT_TINY))
-                        .text_color(theme.text_faint)
-                        .child(s.targets_title),
-                )
-                .child(panel(theme).px(px(16.)).py(px(14.)).child(list))
-        }
-        ScanScope::Custom => {
-            let mut content = div().flex().flex_col().gap(px(6.));
+            let mut body = div().flex().flex_col();
             if app.custom_paths.is_empty() {
-                content = content.child(
+                body = body.child(
                     div()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(theme.text_faint)
-                        .child(s.targets_empty),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .pb(px(14.))
+                        .pt(px(2.))
+                        .child(icon(Icon::FolderPlus, 15.0, theme.text_faint))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SMALL))
+                                .line_height(px(18.))
+                                .text_color(theme.text_faint)
+                                .child(s.targets_empty),
+                        ),
                 );
             } else {
                 let total = app.custom_paths.len();
@@ -565,7 +805,9 @@ pub fn render_scan(
                         .flex()
                         .items_center()
                         .gap(px(9.))
-                        .min_h(px(34.))
+                        .min_h(px(38.))
+                        .pl(px(16.))
+                        .pr(px(8.))
                         .when(index + 1 < total, |this| {
                             this.border_b_1().border_color(theme.border)
                         })
@@ -587,13 +829,11 @@ pub fn render_scan(
                                 .text_ellipsis()
                                 .font_family(FONT_MONO)
                                 .text_size(px(TEXT_SMALL))
+                                .line_height(px(18.))
                                 .text_color(theme.text)
-                                .child(compact_path(&path, if compact { 46 } else { 88 })),
-                        );
-                    let row = if locked {
-                        row.opacity(0.6)
-                    } else {
-                        row.child(
+                                .child(compact_path(&path, if compact { 42 } else { 82 })),
+                        )
+                        .child(
                             icon_button(
                                 app,
                                 cx,
@@ -609,48 +849,168 @@ pub fn render_scan(
                                     app.remove_custom_path(&path_for_remove, cx)
                                 },
                             )),
-                        )
-                    };
-                    content = content.child(row);
+                        );
+                    body = body.child(row);
                 }
             }
+            panel(theme).overflow_hidden().child(header).child(body)
+        }
+    }
+}
+
+fn engine_notice(
+    app: &RustyClamApp,
+    cx: &mut Context<RustyClamApp>,
+    theme: &Theme,
+    s: &Strings,
+) -> Option<Div> {
+    if app.is_updating() {
+        return Some(
             div()
                 .flex()
-                .flex_col()
+                .items_center()
                 .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .child(spinning(
+                    "scan-update-spinner",
+                    Icon::Refresh,
+                    15.0,
+                    theme.accent,
+                ))
                 .child(
                     div()
-                        .text_size(px(TEXT_TINY))
-                        .text_color(theme.text_faint)
-                        .child(s.targets_title),
+                        .text_size(px(TEXT_SMALL))
+                        .line_height(px(18.))
+                        .text_color(theme.text_muted)
+                        .child(s.updating_button),
+                ),
+        );
+    }
+    match &app.engine {
+        EngineState::Ready(_) => None,
+        EngineState::Loading { .. } => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .child(spinning(
+                    "scan-engine-spinner",
+                    Icon::Refresh,
+                    15.0,
+                    theme.text_muted,
+                ))
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .line_height(px(18.))
+                        .text_color(theme.text_muted)
+                        .child(app.loading_text(s)),
+                ),
+        ),
+        EngineState::Unavailable(_) => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(theme.danger_soft)
+                .border_1()
+                .border_color(theme.danger)
+                .child(icon(Icon::Alert, 16.0, theme.danger))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(TEXT_SMALL))
+                        .line_height(px(18.))
+                        .text_color(theme.text)
+                        .child(s.overview_subtitle_engine_error),
                 )
-                .child(panel(theme).px(px(16.)).py(px(10.)).child(content))
-        }
-    };
-    page = page.child(targets_block);
+                .child(
+                    button(
+                        app,
+                        cx,
+                        "scan-engine-settings",
+                        s.nav_settings,
+                        Some(Icon::Settings),
+                        theme,
+                        ButtonKind::Secondary,
+                        ControlSize::Small,
+                        true,
+                    )
+                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                        app.set_screen(Screen::Settings, cx)
+                    })),
+                ),
+        ),
+    }
+}
 
-    let mut actions = div().flex().items_center().gap(px(8.)).flex_wrap();
-    if scanning {
-        let cancelling = app.is_cancelling();
-        actions = actions.child(
-            button(
+pub fn render_scan(
+    app: &RustyClamApp,
+    theme: &Theme,
+    s: &Strings,
+    layout: Layout,
+    cx: &mut Context<RustyClamApp>,
+) -> Div {
+    let compact = layout.is_compact();
+    let scanning = app.is_scanning();
+    let locked = scanning;
+    let language = app.settings.language;
+
+    let mut page = div().flex().flex_col().gap(px(20.)).child(screen_header(
+        s.scan_title,
+        s.scan_subtitle,
+        theme,
+    ));
+
+    if !scanning {
+        let scope_block = div()
+            .flex()
+            .gap(px(10.))
+            .when(compact, |this| this.flex_col())
+            .when(!compact, |this| this.flex_row())
+            .child(div().flex_1().min_w(px(0.)).child(scope_card(
                 app,
                 cx,
-                "scan-stop",
-                if cancelling {
-                    s.stopping_scan
-                } else {
-                    s.stop_scan
-                },
-                Some(Icon::Stop),
+                "scan-scope-quick",
+                ScanScope::Quick,
+                app.scan_scope == ScanScope::Quick,
+                s.scope_quick,
+                s.scope_quick_desc,
+                Icon::Scan,
                 theme,
-                ButtonKind::Secondary,
-                ControlSize::Normal,
-                !cancelling,
-            )
-            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.cancel_scan(cx))),
-        );
-    } else {
+                locked,
+            )))
+            .child(div().flex_1().min_w(px(0.)).child(scope_card(
+                app,
+                cx,
+                "scan-scope-custom",
+                ScanScope::Custom,
+                app.scan_scope == ScanScope::Custom,
+                s.scope_custom,
+                s.scope_custom_desc,
+                Icon::Folder,
+                theme,
+                locked,
+            )));
+        page = page.child(scope_block);
+
+        page = page.child(targets_block(app, theme, s, layout, cx));
+
         let can_start = app.engine_ready()
             && match app.scan_scope {
                 ScanScope::Quick => true,
@@ -671,161 +1031,107 @@ pub fn render_scan(
         if can_start {
             start = start.on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.start_scan(cx)));
         }
-        actions = actions.child(start);
-    }
-    if app.scan_scope == ScanScope::Custom {
-        let can_add = !locked;
-        let mut add_folder = button(
-            app,
-            cx,
-            "scan-add-folder",
-            s.add_folder,
-            Some(Icon::FolderPlus),
-            theme,
-            ButtonKind::Secondary,
-            ControlSize::Normal,
-            can_add,
-        );
-        if can_add {
-            add_folder = add_folder.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                app.open_picker(PickerPurpose::ScanFolder, cx)
-            }));
-        }
-        let mut add_file = button(
-            app,
-            cx,
-            "scan-add-file",
-            s.add_file,
-            Some(Icon::File),
-            theme,
-            ButtonKind::Secondary,
-            ControlSize::Normal,
-            can_add,
-        );
-        if can_add {
-            add_file = add_file.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                app.open_picker(PickerPurpose::ScanFile, cx)
-            }));
-        }
-        actions = actions.child(add_folder).child(add_file);
-    }
-    page = page.child(actions);
-
-    if scanning && app.is_cancelling() {
-        page = page.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(spinning(
-                    "scan-stopping-spinner",
-                    Icon::Refresh,
-                    14.0,
-                    theme.warning,
-                ))
-                .child(
-                    div()
-                        .text_size(px(TEXT_TINY))
-                        .text_color(theme.warning)
-                        .child(s.scan_stopping_hint),
-                ),
-        );
-    }
-
-    if !app.engine_ready() && !scanning {
-        let (message, loading) = match &app.engine {
-            EngineState::Loading { .. } => (app.loading_text(s), true),
-            EngineState::Unavailable(_) => (s.overview_subtitle_engine_error.to_string(), false),
-            EngineState::Ready(_) => (String::new(), false),
-        };
-        if !message.is_empty() {
-            let leading = if loading {
-                spinning("scan-engine-spinner", Icon::Refresh, 14.0, theme.text_faint)
-            } else {
-                icon(Icon::Info, 14.0, theme.text_faint).into_any_element()
-            };
-            page = page.child(
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .flex_wrap()
+            .child(start);
+        if app.scan_scope == ScanScope::Quick {
+            actions = actions.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(leading)
-                    .child(
-                        div()
-                            .text_size(px(TEXT_TINY))
-                            .text_color(theme.text_faint)
-                            .child(message),
-                    ),
+                    .flex_1()
+                    .min_w(px(180.))
+                    .text_size(px(TEXT_TINY))
+                    .line_height(px(16.))
+                    .text_color(theme.text_faint)
+                    .child(s.quick_scan_hint),
             );
+        }
+        page = page.child(actions);
+
+        if let Some(notice) = engine_notice(app, cx, theme, s) {
+            page = page.child(notice);
         }
     }
 
     let runtime_block = match &app.scan {
         ScanRuntime::Idle => None,
         ScanRuntime::Preparing { targets } => Some(
-            panel(theme).px(px(20.)).py(px(18.)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(spinning(
-                        "scan-preparing-spinner",
-                        Icon::Refresh,
-                        18.0,
-                        theme.text_muted,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_BODY))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(s.scan_preparing),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TEXT_TINY))
-                                    .text_color(theme.text_faint)
-                                    .child(format!(
-                                        "{} · {}",
-                                        targets.len(),
-                                        targets
-                                            .first()
-                                            .map(|path| compact_path(path, 60))
-                                            .unwrap_or_default()
-                                    )),
-                            ),
-                    ),
-            ),
+            panel(theme)
+                .overflow_hidden()
+                .px(px(20.))
+                .py(px(18.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(spinning(
+                            "scan-preparing-spinner",
+                            Icon::Refresh,
+                            18.0,
+                            theme.text_muted,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .line_height(px(20.))
+                                        .text_color(theme.text)
+                                        .child(s.scan_preparing),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TEXT_TINY))
+                                        .line_height(px(15.))
+                                        .text_color(theme.text_faint)
+                                        .child(format!(
+                                            "{} · {}",
+                                            targets.len(),
+                                            targets
+                                                .first()
+                                                .map(|path| compact_path(path, 60))
+                                                .unwrap_or_default()
+                                        )),
+                                ),
+                        ),
+                ),
         ),
         ScanRuntime::Running(run) => Some(render_running(app, run, language, theme, s, layout, cx)),
         ScanRuntime::Finished(report) => {
             Some(render_finished(app, report, language, theme, s, layout, cx))
         }
         ScanRuntime::Failed(message) => Some(
-            panel(theme)
-                .px(px(20.))
-                .py(px(16.))
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(16.))
+                .py(px(12.))
+                .rounded(px(12.))
+                .bg(theme.danger_soft)
+                .border_1()
                 .border_color(theme.danger)
+                .child(icon(Icon::Alert, 18.0, theme.danger))
                 .child(
                     div()
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .child(icon(Icon::Alert, 18.0, theme.danger))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(theme.danger)
-                                .line_height(px(19.))
-                                .child(fmt(s.scan_failed, &[("error", message)])),
-                        ),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text)
+                        .line_height(px(19.))
+                        .child(fmt(s.scan_failed, &[("error", message)])),
                 ),
         ),
     };

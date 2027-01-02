@@ -6,13 +6,74 @@ use gpui::{
     SpringAnimation, SpringConfig, Stateful, Window, div, prelude::*, px,
 };
 
-const HOVER_STIFFNESS: f32 = 420.0;
-const HOVER_DAMPING: f32 = 40.0;
+const HOVER_STIFFNESS: f32 = 460.0;
+const HOVER_DAMPING: f32 = 46.0;
+
+/// Toggle geometry. Track is 44×24, knob is 18×18 and sits exactly centered
+/// vertically (3px above and below); horizontally it travels from 3px to 23px.
+pub const TOGGLE_WIDTH: f32 = 44.0;
+pub const TOGGLE_HEIGHT: f32 = 24.0;
+pub const TOGGLE_KNOB: f32 = 18.0;
+pub const TOGGLE_PAD: f32 = 3.0;
+pub const TOGGLE_KNOB_TOP: f32 = (TOGGLE_HEIGHT - TOGGLE_KNOB) / 2.0;
+pub const TOGGLE_KNOB_OFF_LEFT: f32 = TOGGLE_PAD;
+pub const TOGGLE_KNOB_ON_LEFT: f32 = TOGGLE_WIDTH - TOGGLE_KNOB - TOGGLE_PAD;
+pub const TOGGLE_TRAVEL: f32 = TOGGLE_KNOB_ON_LEFT - TOGGLE_KNOB_OFF_LEFT;
+
+/// Slightly overdamped (ζ ≈ 1.1) so the track color settles without overshoot.
+pub const TOGGLE_TRACK_SPRING: SpringConfig = SpringConfig::new(480.0, 48.0, 1.0);
+/// Slightly overdamped (ζ ≈ 1.14) so the knob slides without bouncing.
+pub const TOGGLE_KNOB_SPRING: SpringConfig = SpringConfig::new(520.0, 52.0, 1.0);
 
 pub fn hover_spring(hovered: bool) -> SpringAnimation<bool> {
     SpringAnimation::new(SpringConfig::new(HOVER_STIFFNESS, HOVER_DAMPING, 1.0))
         .to(hovered)
         .with_epsilon(0.004)
+}
+
+/// Absolute full-size tint layer animated with the shared hover spring.
+pub fn tint_layer(
+    id: impl Into<SharedString>,
+    active: bool,
+    radius: f32,
+    color: Rgba,
+) -> impl IntoElement {
+    let id: SharedString = id.into();
+    let base = gpui::rgba(0x00000000);
+    div()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .right(px(0.))
+        .bottom(px(0.))
+        .rounded(px(radius))
+        .with_spring(
+            SharedString::from(format!("tint-{id}")),
+            hover_spring(active),
+            move |layer, phase| {
+                let t = phase.0.clamp(0.0, 1.0);
+                layer.bg(lerp_color(base, color, t))
+            },
+        )
+}
+
+pub fn icon_badge(
+    icon_name: Icon,
+    tile: f32,
+    icon_size: f32,
+    radius: f32,
+    fg: Rgba,
+    bg: Rgba,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(tile))
+        .rounded(px(radius))
+        .bg(bg)
+        .child(icon(icon_name, icon_size, fg))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,7 +113,7 @@ fn palette(theme: &Theme, kind: ButtonKind) -> ButtonPalette {
         },
         ButtonKind::Secondary => ButtonPalette {
             bg: theme.surface_raised,
-            bg_hover: theme.bg_alt,
+            bg_hover: theme.hover,
             fg: theme.text,
             fg_hover: theme.text,
             border: theme.border_strong,
@@ -238,7 +299,8 @@ pub fn pill(label: impl Into<SharedString>, fg: Rgba, bg: Rgba, dot: bool) -> Di
         .text_color(fg)
         .font_family(FONT_SANS)
         .font_weight(FontWeight::MEDIUM)
-        .text_size(px(TEXT_TINY));
+        .text_size(px(TEXT_TINY))
+        .line_height(px(15.));
     if dot {
         element = element.child(div().size(px(6.)).rounded_full().bg(fg));
     }
@@ -267,7 +329,7 @@ pub fn toggle(
         .border_1()
         .with_spring(
             SharedString::from(format!("track-{id}")),
-            SpringAnimation::new(SpringConfig::new(360.0, 38.0, 1.0))
+            SpringAnimation::new(TOGGLE_TRACK_SPRING)
                 .to(checked)
                 .with_epsilon(0.004),
             move |layer, phase| {
@@ -277,29 +339,37 @@ pub fn toggle(
                     .border_color(lerp_color(theme.border_strong, theme.accent, t))
             },
         );
-    let knob_left = if checked { px(23.) } else { px(3.) };
+    let knob_left = if checked {
+        px(TOGGLE_KNOB_ON_LEFT)
+    } else {
+        px(TOGGLE_KNOB_OFF_LEFT)
+    };
     let knob = div()
         .absolute()
-        .top(px(3.))
-        .size(px(14.))
+        .top(px(TOGGLE_KNOB_TOP))
+        .size(px(TOGGLE_KNOB))
         .rounded_full()
+        .border_1()
+        .shadow_xs()
         .with_spring(
             SharedString::from(format!("knob-{id}")),
-            SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0))
+            SpringAnimation::new(TOGGLE_KNOB_SPRING)
                 .to(knob_left)
-                .with_epsilon(0.4),
+                .with_epsilon(0.1),
             move |el, left| {
-                let t = ((left.as_f32() - 3.0) / 20.0).clamp(0.0, 1.0);
+                let t = ((left.as_f32() - TOGGLE_KNOB_OFF_LEFT) / TOGGLE_TRAVEL).clamp(0.0, 1.0);
                 el.left(left)
-                    .bg(lerp_color(theme.surface_raised, theme.on_accent, t))
+                    .bg(lerp_color(theme.knob, theme.on_accent, t))
+                    .border_color(lerp_color(theme.border_strong, theme.accent, t))
             },
         );
     div()
         .id(id)
         .relative()
         .flex_none()
-        .w(px(40.))
-        .h(px(22.))
+        .w(px(TOGGLE_WIDTH))
+        .h(px(TOGGLE_HEIGHT))
+        .rounded_full()
         .when(enabled, |this| this.cursor_pointer())
         .when(!enabled, |this| this.opacity(0.45))
         .child(track)
@@ -331,7 +401,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         .rounded(px(10.))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.bg_alt);
+        .bg(theme.sunken);
     for (index, segment) in segments.iter().enumerate() {
         let value = segment.value;
         let is_active = value == selected;
@@ -342,6 +412,11 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         } else {
             theme.text_muted
         };
+        let icon_fg = if is_active {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
         let fg_hover = theme.text;
         let background = div()
             .absolute()
@@ -349,7 +424,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             .left(px(0.))
             .right(px(0.))
             .bottom(px(0.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .with_spring(
                 SharedString::from(format!("seg-bg-{id}")),
                 hover_spring(hovered),
@@ -367,7 +442,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             .gap(px(6.))
             .h(px(30.))
             .px(px(12.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .font_family(FONT_SANS)
             .font_weight(if is_active {
                 FontWeight::MEDIUM
@@ -386,10 +461,10 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             }))
             .child(background);
         if let Some(icon_name) = segment.icon {
-            item = item.child(icon(icon_name, 14.0, fg).with_spring(
+            item = item.child(icon(icon_name, 14.0, icon_fg).with_spring(
                 SharedString::from(format!("seg-icon-{id}")),
                 hover_spring(hovered),
-                move |svg, phase| svg.text_color(lerp_color(fg, fg_hover, phase.0)),
+                move |svg, phase| svg.text_color(lerp_color(icon_fg, fg_hover, phase.0)),
             ));
         }
         item = item.child(
@@ -425,7 +500,7 @@ pub fn screen_header(
         )
         .child(
             div()
-                .max_w(px(680.))
+                .max_w(px(700.))
                 .text_size(px(TEXT_BODY))
                 .text_color(theme.text_muted)
                 .line_height(px(20.))
@@ -438,11 +513,8 @@ pub fn section_label(title: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_size(px(TEXT_SECTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text)
+        .line_height(px(20.))
         .child(title.into())
-}
-
-pub fn divider(theme: &Theme) -> Div {
-    div().w_full().h(px(1.)).bg(theme.border)
 }
 
 pub fn panel(theme: &Theme) -> Div {
@@ -486,33 +558,6 @@ pub fn modal_card(theme: &Theme, width: f32) -> Stateful<Div> {
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
-pub fn stat_block(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    theme: &Theme,
-) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .min_w(px(96.))
-        .child(
-            div()
-                .font_family(FONT_MONO)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(20.))
-                .text_color(theme.text)
-                .line_height(px(24.))
-                .child(value.into()),
-        )
-        .child(
-            div()
-                .text_size(px(TEXT_TINY))
-                .text_color(theme.text_faint)
-                .child(label.into()),
-        )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Success,
@@ -525,9 +570,9 @@ pub fn toast_view(
     kind: ToastKind,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (accent, icon_name) = match kind {
-        ToastKind::Success => (theme.success, Icon::Check),
-        ToastKind::Error => (theme.danger, Icon::Alert),
+    let (accent, soft, icon_name) = match kind {
+        ToastKind::Success => (theme.success, theme.success_soft, Icon::Check),
+        ToastKind::Error => (theme.danger, theme.danger_soft, Icon::Alert),
     };
     div()
         .id(id)
@@ -535,14 +580,14 @@ pub fn toast_view(
         .items_center()
         .gap(px(10.))
         .max_w(px(420.))
-        .px(px(14.))
+        .px(px(12.))
         .py(px(10.))
-        .rounded(px(10.))
+        .rounded(px(12.))
         .bg(theme.surface_raised)
         .border_1()
         .border_color(theme.border)
         .shadow_lg()
-        .child(icon(icon_name, 16.0, accent))
+        .child(icon_badge(icon_name, 28.0, 15.0, 8.0, accent, soft))
         .child(
             div()
                 .min_w(px(0.))
@@ -551,4 +596,52 @@ pub fn toast_view(
                 .line_height(px(18.))
                 .child(text.into()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_overdamped(config: SpringConfig) {
+        let (_, damping_ratio) = config.canonical();
+        assert!(
+            damping_ratio >= 1.0,
+            "spring must not overshoot, damping ratio was {damping_ratio}"
+        );
+        assert!(
+            damping_ratio <= 1.35,
+            "spring should stay responsive, damping ratio was {damping_ratio}"
+        );
+    }
+
+    #[test]
+    fn toggle_geometry_is_centered_and_inside_track() {
+        assert_eq!((TOGGLE_WIDTH, TOGGLE_HEIGHT), (44.0, 24.0));
+        assert_eq!((TOGGLE_KNOB, TOGGLE_PAD), (18.0, 3.0));
+        assert_eq!(TOGGLE_KNOB_TOP, 3.0);
+        assert_eq!(TOGGLE_HEIGHT - TOGGLE_KNOB - TOGGLE_KNOB_TOP, 3.0);
+        assert_eq!(TOGGLE_KNOB_OFF_LEFT, 3.0);
+        assert_eq!(TOGGLE_KNOB_ON_LEFT, 23.0);
+        assert_eq!(TOGGLE_KNOB_ON_LEFT + TOGGLE_KNOB + TOGGLE_PAD, TOGGLE_WIDTH);
+        assert_eq!(TOGGLE_TRAVEL, 20.0);
+        assert_eq!(
+            TOGGLE_KNOB_OFF_LEFT,
+            TOGGLE_WIDTH - TOGGLE_KNOB - TOGGLE_KNOB_ON_LEFT
+        );
+    }
+
+    #[test]
+    fn toggle_springs_are_slightly_overdamped() {
+        assert_overdamped(TOGGLE_TRACK_SPRING);
+        assert_overdamped(TOGGLE_KNOB_SPRING);
+        assert_overdamped(SpringConfig::new(HOVER_STIFFNESS, HOVER_DAMPING, 1.0));
+    }
+
+    #[test]
+    fn toggle_knob_never_leaves_track_at_spring_extremes() {
+        for left in [TOGGLE_KNOB_OFF_LEFT, TOGGLE_KNOB_ON_LEFT] {
+            assert!(left >= TOGGLE_PAD);
+            assert!(left + TOGGLE_KNOB <= TOGGLE_WIDTH - TOGGLE_PAD);
+        }
+    }
 }

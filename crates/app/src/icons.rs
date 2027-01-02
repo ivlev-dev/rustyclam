@@ -32,6 +32,8 @@ pub enum Icon {
     Monitor,
     Globe,
     Stop,
+    Bell,
+    ChevronRight,
 }
 
 impl Icon {
@@ -63,6 +65,8 @@ impl Icon {
             Icon::Monitor => include_bytes!("../assets/icons/monitor.svg").as_slice(),
             Icon::Globe => include_bytes!("../assets/icons/globe.svg").as_slice(),
             Icon::Stop => include_bytes!("../assets/icons/stop.svg").as_slice(),
+            Icon::Bell => include_bytes!("../assets/icons/bell.svg").as_slice(),
+            Icon::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg").as_slice(),
         }
     }
 }

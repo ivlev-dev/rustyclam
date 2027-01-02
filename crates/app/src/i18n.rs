@@ -62,6 +62,12 @@ pub struct Strings {
     pub last_scan_summary: &'static str,
     pub events_title: &'static str,
     pub events_empty: &'static str,
+    pub events_history_link: &'static str,
+    pub ledger_helper: &'static str,
+    pub overview_action_scope: &'static str,
+    pub overview_action_quarantine: &'static str,
+    pub overview_action_settings: &'static str,
+    pub empty_run_scan: &'static str,
     pub event_type_scan: &'static str,
     pub event_type_update: &'static str,
     pub event_type_quarantine: &'static str,
@@ -296,6 +302,12 @@ static RU: Strings = Strings {
     last_scan_summary: "Файлов проверено: {files}  ·  {duration}  ·  {date}",
     events_title: "Журнал событий",
     events_empty: "Событий пока нет. Здесь появятся результаты проверок и обновлений.",
+    events_history_link: "Вся история",
+    ledger_helper: "Помощник",
+    overview_action_scope: "Выбрать область",
+    overview_action_quarantine: "Открыть карантин",
+    overview_action_settings: "Настройки баз",
+    empty_run_scan: "Запустить проверку",
     event_type_scan: "Проверка",
     event_type_update: "Обновление",
     event_type_quarantine: "Карантин",
@@ -530,6 +542,12 @@ static EN: Strings = Strings {
     last_scan_summary: "Files scanned: {files}  ·  {duration}  ·  {date}",
     events_title: "Event log",
     events_empty: "No events yet. Scan results and database updates will appear here.",
+    events_history_link: "All history",
+    ledger_helper: "Helper",
+    overview_action_scope: "Choose scope",
+    overview_action_quarantine: "Open quarantine",
+    overview_action_settings: "Database settings",
+    empty_run_scan: "Run a scan",
     event_type_scan: "Scan",
     event_type_update: "Update",
     event_type_quarantine: "Quarantine",
@@ -814,6 +832,15 @@ mod tests {
             $m!($ru.last_scan_summary, $en.last_scan_summary);
             $m!($ru.events_title, $en.events_title);
             $m!($ru.events_empty, $en.events_empty);
+            $m!($ru.events_history_link, $en.events_history_link);
+            $m!($ru.ledger_helper, $en.ledger_helper);
+            $m!($ru.overview_action_scope, $en.overview_action_scope);
+            $m!(
+                $ru.overview_action_quarantine,
+                $en.overview_action_quarantine
+            );
+            $m!($ru.overview_action_settings, $en.overview_action_settings);
+            $m!($ru.empty_run_scan, $en.empty_run_scan);
             $m!($ru.event_type_scan, $en.event_type_scan);
             $m!($ru.event_type_update, $en.event_type_update);
             $m!($ru.event_type_quarantine, $en.event_type_quarantine);

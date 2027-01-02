@@ -4,7 +4,9 @@ pub mod quarantine;
 pub mod scan;
 pub mod settings;
 
-use crate::app::{ConfirmDialog, EngineState, EventItem, EventKind, RustyClamApp, Screen};
+use crate::app::{
+    ConfirmDialog, EngineState, EventItem, EventKind, RustyClamApp, Screen, database_is_stale,
+};
 use crate::format::{compact_path, format_count, format_short_datetime};
 use crate::i18n::{Strings, format as fmt};
 use crate::icons::{Icon, icon, spinning};
@@ -38,8 +40,17 @@ impl Layout {
 
     pub fn content_padding(self) -> f32 {
         match self {
+            Layout::Compact => 16.0,
+            Layout::Medium => 24.0,
+            Layout::Wide => 32.0,
+        }
+    }
+
+    pub fn content_vertical(self) -> f32 {
+        match self {
             Layout::Compact => 18.0,
-            _ => 32.0,
+            Layout::Medium => 24.0,
+            Layout::Wide => 28.0,
         }
     }
 
@@ -113,7 +124,7 @@ fn render_content(
     cx: &mut Context<RustyClamApp>,
 ) -> Stateful<Div> {
     let padding = layout.content_padding();
-    let vertical = if layout.is_compact() { 20.0 } else { 28.0 };
+    let vertical = layout.content_vertical();
     let page = match app.screen {
         Screen::Overview => overview::render_overview(app, theme, s, layout, cx),
         Screen::Scan => scan::render_scan(app, theme, s, layout, cx),
@@ -172,23 +183,37 @@ fn render_sidebar(
     let mut sidebar = div()
         .flex_none()
         .h_full()
-        .w(px(if wide { 236. } else { 70. }))
+        .w(px(if wide { 240. } else { 72. }))
         .bg(theme.sidebar_bg)
         .border_r_1()
         .border_color(theme.sidebar_border)
         .flex()
         .flex_col()
-        .px(px(if wide { 14. } else { 10. }))
+        .px(px(if wide { 14. } else { 12. }))
         .py(px(18.));
+
+    let logo_tile = |size: f32, icon_size: f32| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(11.))
+            .bg(gpui::rgba(0xFFFFFF0F))
+            .border_1()
+            .border_color(theme.sidebar_border)
+            .child(icon(Icon::Logo, icon_size, theme.sidebar_accent))
+    };
 
     let brand = if wide {
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .px(px(8.))
-            .pb(px(22.))
-            .child(icon(Icon::Logo, 26.0, theme.sidebar_accent))
+            .gap(px(11.))
+            .px(px(6.))
+            .pb(px(24.))
+            .child(logo_tile(38.0, 22.0))
             .child(
                 div()
                     .flex()
@@ -198,22 +223,24 @@ fn render_sidebar(
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(20.))
                             .text_color(theme.sidebar_text)
                             .child(s.app_name),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
+                            .line_height(px(14.))
                             .text_color(theme.sidebar_muted)
                             .child(s.tagline),
                     ),
             )
     } else {
-        div().flex().justify_center().pb(px(20.)).child(icon(
-            Icon::Logo,
-            26.0,
-            theme.sidebar_accent,
-        ))
+        div()
+            .flex()
+            .justify_center()
+            .pb(px(22.))
+            .child(logo_tile(40.0, 23.0))
     };
     sidebar = sidebar.child(brand);
 
@@ -224,6 +251,11 @@ fn render_sidebar(
         let id = SharedString::from(format!("nav-{screen:?}"));
         let hovered = !active && app.is_hovered(&id);
         let target = active || hovered;
+        let tint = if active {
+            theme.sidebar_active
+        } else {
+            theme.sidebar_hover
+        };
         let base_color = if active {
             theme.sidebar_accent
         } else {
@@ -236,25 +268,6 @@ fn render_sidebar(
         };
         let id_hover = id.clone();
         let theme_copy = *theme;
-        let background = div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .right(px(0.))
-            .bottom(px(0.))
-            .rounded(px(9.))
-            .with_spring(
-                SharedString::from(format!("nav-bg-{screen:?}")),
-                hover_spring(target),
-                move |layer, phase| {
-                    let t = phase.0.clamp(0.0, 1.0);
-                    layer.bg(lerp_color(
-                        gpui::rgba(0x00000000),
-                        theme_copy.sidebar_active,
-                        t,
-                    ))
-                },
-            );
         let icon_element = icon(icon_name, 18.0, base_color).with_spring(
             SharedString::from(format!("nav-icon-{screen:?}")),
             hover_spring(hovered),
@@ -262,15 +275,15 @@ fn render_sidebar(
                 svg.text_color(lerp_color(base_color, theme_copy.sidebar_text, phase.0))
             },
         );
-        let item = div()
+        let mut item = div()
             .id(id)
             .relative()
             .flex()
             .items_center()
-            .gap(px(11.))
+            .gap(px(10.))
             .h(px(40.))
             .px(px(if wide { 11. } else { 0. }))
-            .rounded(px(9.))
+            .rounded(px(10.))
             .justify_start()
             .when(!wide, |this| this.justify_center())
             .text_size(px(TEXT_BODY))
@@ -284,25 +297,38 @@ fn render_sidebar(
                 app.set_hovered(id_hover.clone(), *is_hovered, cx);
             }))
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.set_screen(screen, cx)))
-            .child(background)
-            .child(icon_element)
-            .when(wide, |this| {
-                this.child(
-                    div()
-                        .with_spring(
-                            SharedString::from(format!("nav-fg-{screen:?}")),
-                            hover_spring(hovered),
-                            move |text, phase| {
-                                text.text_color(lerp_color(
-                                    text_base,
-                                    theme_copy.sidebar_text,
-                                    phase.0,
-                                ))
-                            },
-                        )
-                        .child(label),
-                )
-            });
+            .child(tint_layer(
+                SharedString::from(format!("nav-bg-{screen:?}")),
+                target,
+                10.0,
+                tint,
+            ));
+        if active {
+            item = item.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(11.))
+                    .bottom(px(11.))
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(theme.sidebar_accent),
+            );
+        }
+        item = item.child(icon_element);
+        if wide {
+            item = item.child(
+                div()
+                    .with_spring(
+                        SharedString::from(format!("nav-fg-{screen:?}")),
+                        hover_spring(hovered),
+                        move |text, phase| {
+                            text.text_color(lerp_color(text_base, theme_copy.sidebar_text, phase.0))
+                        },
+                    )
+                    .child(label),
+            );
+        }
         nav = nav.child(item);
     }
     sidebar = sidebar.child(nav).child(div().flex_1());
@@ -318,10 +344,15 @@ fn render_sidebar_footer(
     cx: &mut Context<RustyClamApp>,
 ) -> Div {
     let loading = matches!(app.engine, EngineState::Loading { .. });
+    let stale = app.engine_ready() && database_is_stale(&app.system);
     let (status_color, status_text, detail) = match &app.engine {
         EngineState::Loading { .. } => (theme.sidebar_muted, app.loading_text(s), None),
         EngineState::Ready(info) => (
-            theme.sidebar_accent,
+            if stale {
+                theme.warning
+            } else {
+                theme.sidebar_accent
+            },
             fmt(
                 s.signatures_count,
                 &[("n", &format_count(info.signatures, app.settings.language))],
@@ -342,20 +373,20 @@ fn render_sidebar_footer(
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(34.))
-                    .rounded(px(9.))
+                    .size(px(36.))
+                    .rounded(px(10.))
                     .bg(gpui::rgba(0xFFFFFF0A))
                     .border_1()
                     .border_color(theme.sidebar_border)
                     .child(if loading {
                         spinning(
-                            "sidebar-rail-spinner",
+                            "sidebar-rail-status-spinner",
                             Icon::Refresh,
                             15.0,
                             theme.sidebar_muted,
@@ -370,16 +401,17 @@ fn render_sidebar_footer(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(34.))
-                    .rounded(px(9.))
+                    .size(px(36.))
+                    .rounded(px(10.))
                     .border_1()
                     .border_color(theme.sidebar_border)
-                    .bg(gpui::rgba(0xFFFFFF10))
+                    .bg(gpui::rgba(0xFFFFFF12))
                     .text_color(theme.sidebar_text)
                     .when(!updating, |this| {
                         this.cursor_pointer().hover(|style| {
                             style
-                                .bg(gpui::rgba(0xFFFFFF1F))
+                                .bg(gpui::rgba(0xFFFFFF20))
+                                .border_color(gpui::rgba(0xFFFFFF26))
                                 .text_color(theme.sidebar_text)
                         })
                     })
@@ -391,7 +423,7 @@ fn render_sidebar_footer(
                     }))
                     .child(if updating {
                         spinning(
-                            "sidebar-rail-spinner",
+                            "sidebar-rail-update-spinner",
                             Icon::Refresh,
                             16.0,
                             theme.sidebar_text,
@@ -402,12 +434,22 @@ fn render_sidebar_footer(
             );
     }
 
+    let status_leading = if loading {
+        spinning(
+            "sidebar-status-spinner",
+            Icon::Refresh,
+            13.0,
+            theme.sidebar_muted,
+        )
+    } else {
+        dot(status_color, 7.).into_any_element()
+    };
     let mut panel = div()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .p(px(12.))
-        .rounded(px(12.))
+        .gap(px(6.))
+        .p(px(13.))
+        .rounded(px(14.))
         .bg(gpui::rgba(0xFFFFFF0A))
         .border_1()
         .border_color(theme.sidebar_border)
@@ -415,11 +457,12 @@ fn render_sidebar_footer(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .child(dot(status_color, 7.))
+                .gap(px(7.))
+                .child(status_leading)
                 .child(
                     div()
                         .text_size(px(11.5))
+                        .line_height(px(15.))
                         .text_color(theme.sidebar_muted)
                         .child(s.database_label),
                 ),
@@ -428,6 +471,7 @@ fn render_sidebar_footer(
             div()
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
+                .line_height(px(18.))
                 .text_color(theme.sidebar_text)
                 .child(status_text),
         );
@@ -436,6 +480,7 @@ fn render_sidebar_footer(
             div()
                 .font_family(FONT_MONO)
                 .text_size(px(10.5))
+                .line_height(px(14.))
                 .text_color(theme.sidebar_muted)
                 .child(detail),
         );
@@ -449,17 +494,18 @@ fn render_sidebar_footer(
             .gap(px(7.))
             .h(px(34.))
             .w_full()
-            .rounded(px(8.))
+            .mt(px(4.))
+            .rounded(px(9.))
             .border_1()
             .border_color(theme.sidebar_border)
-            .bg(gpui::rgba(0xFFFFFF10))
+            .bg(gpui::rgba(0xFFFFFF12))
             .text_color(theme.sidebar_text)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(TEXT_SMALL))
             .when(!updating, |this| {
                 this.cursor_pointer().hover(|style| {
                     style
-                        .bg(gpui::rgba(0xFFFFFF1F))
+                        .bg(gpui::rgba(0xFFFFFF20))
                         .border_color(gpui::rgba(0xFFFFFF26))
                         .text_color(theme.sidebar_text)
                 })
@@ -488,7 +534,7 @@ fn render_bottom_nav(
 ) -> Div {
     let mut bar = div()
         .flex_none()
-        .h(px(62.))
+        .h(px(64.))
         .w_full()
         .bg(theme.sidebar_bg)
         .border_t_1()
@@ -496,39 +542,30 @@ fn render_bottom_nav(
         .flex()
         .items_center()
         .justify_around()
-        .px(px(6.));
+        .px(px(8.));
     for screen in Screen::ALL {
         let active = app.screen == screen;
         let (label, icon_name) = nav_item(screen, s);
         let id = SharedString::from(format!("bottom-nav-{screen:?}"));
         let hovered = !active && app.is_hovered(&id);
         let target = active || hovered;
+        let tint = if active {
+            theme.sidebar_active
+        } else {
+            theme.sidebar_hover
+        };
         let color = if active {
+            theme.sidebar_accent
+        } else {
+            theme.sidebar_muted
+        };
+        let label_color = if active {
             theme.sidebar_accent
         } else {
             theme.sidebar_muted
         };
         let id_hover = id.clone();
         let theme_copy = *theme;
-        let background = div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .right(px(0.))
-            .bottom(px(0.))
-            .rounded(px(9.))
-            .with_spring(
-                SharedString::from(format!("bottom-bg-{screen:?}")),
-                hover_spring(target),
-                move |layer, phase| {
-                    let t = phase.0.clamp(0.0, 1.0);
-                    layer.bg(lerp_color(
-                        gpui::rgba(0x00000000),
-                        theme_copy.sidebar_active,
-                        t,
-                    ))
-                },
-            );
         let icon_element = icon(icon_name, 20.0, color).with_spring(
             SharedString::from(format!("bottom-icon-{screen:?}")),
             hover_spring(hovered),
@@ -542,24 +579,34 @@ fn render_bottom_nav(
                 .flex_col()
                 .items_center()
                 .gap(px(3.))
-                .px(px(10.))
+                .px(px(14.))
                 .py(px(6.))
-                .rounded(px(9.))
+                .rounded(px(10.))
                 .cursor_pointer()
                 .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
                     app.set_hovered(id_hover.clone(), *is_hovered, cx);
                 }))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.set_screen(screen, cx)))
-                .child(background)
+                .child(tint_layer(
+                    SharedString::from(format!("bottom-bg-{screen:?}")),
+                    target,
+                    10.0,
+                    tint,
+                ))
                 .child(icon_element)
                 .child(
                     div()
                         .text_size(px(10.5))
+                        .line_height(px(13.))
                         .with_spring(
                             SharedString::from(format!("bottom-fg-{screen:?}")),
                             hover_spring(hovered),
                             move |text, phase| {
-                                text.text_color(lerp_color(color, theme_copy.sidebar_text, phase.0))
+                                text.text_color(lerp_color(
+                                    label_color,
+                                    theme_copy.sidebar_text,
+                                    phase.0,
+                                ))
                             },
                         )
                         .child(label),
@@ -599,15 +646,10 @@ fn render_confirm(
     confirm: &ConfirmDialog,
     cx: &mut Context<RustyClamApp>,
 ) -> Stateful<Div> {
-    let accent = if confirm.danger {
-        theme.danger
+    let (accent, soft, icon_name) = if confirm.danger {
+        (theme.danger, theme.danger_soft, Icon::Alert)
     } else {
-        theme.accent
-    };
-    let icon_name = if confirm.danger {
-        Icon::Alert
-    } else {
-        Icon::Restore
+        (theme.accent, theme.accent_soft, Icon::Restore)
     };
     modal_backdrop(theme, "confirm-backdrop")
         .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.close_confirm(cx)))
@@ -615,17 +657,18 @@ fn render_confirm(
             modal_card(theme, 460.0)
                 .px(px(24.))
                 .py(px(22.))
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .child(icon(icon_name, 20.0, accent))
+                        .gap(px(12.))
+                        .child(icon_badge(icon_name, 40.0, 20.0, 12.0, accent, soft))
                         .child(
                             div()
-                                .text_size(px(18.))
+                                .text_size(px(TEXT_HEADING))
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(24.))
                                 .text_color(theme.text)
                                 .child(confirm.title.clone()),
                         ),
@@ -642,7 +685,7 @@ fn render_confirm(
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .pt(px(10.))
+                        .pt(px(8.))
                         .child(
                             button(
                                 app,
@@ -714,8 +757,10 @@ fn render_picker_modal(
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(TEXT_HEADING))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(24.))
+                    .text_color(theme.text)
                     .child(purpose.title(s)),
             )
             .child(
@@ -772,17 +817,20 @@ fn render_picker_modal(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .h(px(32.))
-                .px(px(10.))
+                .h(px(34.))
+                .px(px(11.))
                 .flex()
                 .items_center()
-                .rounded(px(8.))
-                .bg(theme.bg_alt)
+                .gap(px(8.))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(theme.sunken)
                 .border_1()
                 .border_color(theme.border)
+                .child(icon(Icon::Folder, 14.0, theme.accent))
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
+                        .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -798,36 +846,74 @@ fn render_picker_modal(
         .id("picker-list")
         .flex()
         .flex_col()
+        .gap(px(2.))
         .overflow_y_scroll()
         .h(px(320.))
         .px(px(10.))
         .pb(px(10.));
     if picker.loading {
-        list = list.child(div().flex().justify_center().py(px(24.)).child(spinning(
-            "picker-spinner",
-            Icon::Refresh,
-            18.0,
-            theme.text_muted,
-        )));
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .py(px(48.))
+                .child(spinning(
+                    "picker-spinner",
+                    Icon::Refresh,
+                    20.0,
+                    theme.text_muted,
+                )),
+        );
     } else if let Some(error) = error {
         list = list.child(
             div()
-                .px(px(10.))
-                .py(px(16.))
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.danger)
-                .child(fmt(s.picker_error, &[("error", &error)])),
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .py(px(36.))
+                .child(icon_badge(
+                    Icon::Alert,
+                    40.0,
+                    19.0,
+                    12.0,
+                    theme.danger,
+                    theme.danger_soft,
+                ))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_center()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.danger)
+                        .line_height(px(18.))
+                        .child(fmt(s.picker_error, &[("error", &error)])),
+                ),
         );
     } else if entries.is_empty() {
         list = list.child(
             div()
-                .px(px(10.))
-                .py(px(24.))
                 .flex()
-                .justify_center()
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.text_faint)
-                .child(s.picker_empty),
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .py(px(40.))
+                .child(icon_badge(
+                    Icon::Folder,
+                    40.0,
+                    19.0,
+                    12.0,
+                    theme.accent,
+                    theme.accent_soft,
+                ))
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text_muted)
+                        .child(s.picker_empty),
+                ),
         );
     } else {
         for (index, entry) in entries.iter().enumerate() {
@@ -843,35 +929,15 @@ fn render_picker_modal(
                 icon(Icon::File, 17.0, theme.text_muted)
             };
             let size_text = entry_size_label(entry, language);
-            let theme_copy = *theme;
-            let background = div()
-                .absolute()
-                .top(px(0.))
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
-                .rounded(px(7.))
-                .with_spring(
-                    SharedString::from(format!("picker-bg-{index}")),
-                    hover_spring(hovered || is_selected),
-                    move |layer, phase| {
-                        let t = phase.0.clamp(0.0, 1.0);
-                        layer.bg(lerp_color(
-                            gpui::rgba(0x00000000),
-                            theme_copy.accent_soft,
-                            t,
-                        ))
-                    },
-                );
-            let row = div()
+            let mut row = div()
                 .id(row_id)
                 .relative()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .h(px(36.))
+                .h(px(38.))
                 .px(px(10.))
-                .rounded(px(7.))
+                .rounded(px(8.))
                 .cursor_pointer()
                 .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
                     app.set_hovered(id_hover.clone(), *is_hovered, cx);
@@ -883,7 +949,12 @@ fn render_picker_modal(
                         app.picker_select(path.clone(), cx);
                     }
                 }))
-                .child(background)
+                .child(tint_layer(
+                    SharedString::from(format!("picker-bg-{index}")),
+                    hovered || is_selected,
+                    8.0,
+                    theme.accent_soft,
+                ))
                 .child(row_icon)
                 .child(
                     div()
@@ -897,17 +968,21 @@ fn render_picker_modal(
                         .when(is_selected, |this| this.font_weight(FontWeight::MEDIUM))
                         .child(entry.name.clone()),
                 );
-            let row = if size_text.is_empty() {
-                row
-            } else {
-                row.child(
+            if !size_text.is_empty() {
+                row = row.child(
                     div()
+                        .flex_none()
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_TINY))
                         .text_color(theme.text_faint)
                         .child(size_text),
-                )
-            };
+                );
+            }
+            if is_dir {
+                row = row.child(icon(Icon::ChevronRight, 14.0, theme.text_faint));
+            } else if is_selected {
+                row = row.child(icon(Icon::Check, 15.0, theme.accent));
+            }
             list = list.child(row);
         }
     }
@@ -995,39 +1070,48 @@ fn render_toasts(
     deferred(stack).priority(120).into_any_element()
 }
 
-pub fn empty_state(icon_name: Icon, title: &'static str, body: &'static str, theme: &Theme) -> Div {
-    div()
+pub fn empty_state(
+    icon_name: Icon,
+    title: &'static str,
+    body: &'static str,
+    theme: &Theme,
+    action: Option<AnyElement>,
+) -> Div {
+    panel(theme)
         .flex()
         .flex_col()
         .items_center()
         .gap(px(10.))
-        .py(px(48.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(52.))
-                .rounded(px(16.))
-                .bg(theme.accent_soft)
-                .child(icon(icon_name, 24.0, theme.accent)),
-        )
+        .px(px(24.))
+        .py(px(40.))
+        .child(icon_badge(
+            icon_name,
+            52.0,
+            24.0,
+            16.0,
+            theme.accent,
+            theme.accent_soft,
+        ))
         .child(
             div()
                 .text_size(px(TEXT_SECTION))
                 .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(20.))
                 .text_color(theme.text)
                 .child(title),
         )
         .child(
             div()
-                .max_w(px(420.))
+                .max_w(px(400.))
                 .text_center()
                 .text_size(px(TEXT_SMALL))
                 .text_color(theme.text_muted)
                 .line_height(px(19.))
                 .child(body),
         )
+        .when_some(action, |this, action| {
+            this.child(div().pt(px(6.)).child(action))
+        })
 }
 
 pub fn event_presentation(

@@ -1,11 +1,11 @@
-use crate::app::RustyClamApp;
+use crate::app::{RustyClamApp, Screen};
 use crate::format::{compact_path, format_duration, format_short_datetime};
 use crate::i18n::Strings;
 use crate::icons::Icon;
 use crate::theme::*;
 use crate::views::{Layout, empty_state, screen_title_row};
 use crate::widgets::*;
-use gpui::{ClickEvent, Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{ClickEvent, Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use rustyclam_protocol::types::{Language, ScanReport, ScanStatus};
 
 fn status_visual(
@@ -56,22 +56,24 @@ fn table_header(theme: &Theme, s: &Strings) -> Div {
         div()
             .text_size(px(TEXT_TINY))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text_faint)
+            .line_height(px(15.))
+            .text_color(theme.text_muted)
             .child(text)
     };
     div()
         .flex()
         .items_center()
-        .gap(px(14.))
+        .gap(px(12.))
         .px(px(18.))
         .py(px(10.))
+        .bg(theme.sunken)
         .border_b_1()
         .border_color(theme.border)
-        .child(div().w(px(120.)).flex_none().child(cell(s.col_status)))
+        .child(div().w(px(168.)).flex_none().child(cell(s.col_status)))
         .child(div().flex_1().min_w(px(0.)).child(cell(s.col_scope)))
         .child(
             div()
-                .w(px(76.))
+                .w(px(68.))
                 .flex_none()
                 .flex()
                 .justify_end()
@@ -79,7 +81,7 @@ fn table_header(theme: &Theme, s: &Strings) -> Div {
         )
         .child(
             div()
-                .w(px(76.))
+                .w(px(68.))
                 .flex_none()
                 .flex()
                 .justify_end()
@@ -87,7 +89,7 @@ fn table_header(theme: &Theme, s: &Strings) -> Div {
         )
         .child(
             div()
-                .w(px(100.))
+                .w(px(88.))
                 .flex_none()
                 .flex()
                 .justify_end()
@@ -95,7 +97,7 @@ fn table_header(theme: &Theme, s: &Strings) -> Div {
         )
         .child(
             div()
-                .w(px(132.))
+                .w(px(120.))
                 .flex_none()
                 .flex()
                 .justify_end()
@@ -139,7 +141,7 @@ pub fn render_history(
         None
     };
 
-    let mut page = div().flex().flex_col().gap(px(22.)).child(screen_title_row(
+    let mut page = div().flex().flex_col().gap(px(20.)).child(screen_title_row(
         s.history_title,
         s.history_subtitle,
         theme,
@@ -147,11 +149,25 @@ pub fn render_history(
     ));
 
     if reports.is_empty() {
+        let cta = button(
+            app,
+            cx,
+            "history-empty-scan",
+            s.empty_run_scan,
+            Some(Icon::Scan),
+            theme,
+            ButtonKind::Primary,
+            ControlSize::Normal,
+            true,
+        )
+        .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.set_screen(Screen::Scan, cx)))
+        .into_any_element();
         page = page.child(empty_state(
             Icon::History,
             s.history_empty_title,
             s.history_empty_body,
             theme,
+            Some(cta),
         ));
         return page;
     }
@@ -162,19 +178,37 @@ pub fn render_history(
         for (index, report) in reports.iter().copied().enumerate() {
             let (status_label, fg, bg) = status_visual(report.status, s, theme);
             let (scope_label, scope_detail) = scope_visual(report, &quick_targets, s);
+            let row_id = SharedString::from(format!("h-row-{index}"));
+            let hovered = app.is_hovered(&row_id);
+            let id_hover = row_id.clone();
             let row = div()
+                .id(row_id)
+                .relative()
                 .flex()
                 .items_center()
-                .gap(px(14.))
-                .px(px(18.))
+                .gap(px(12.))
+                .mx(px(6.))
+                .px(px(12.))
                 .py(px(11.))
+                .rounded(px(8.))
                 .when(index + 1 < total, |this| {
                     this.border_b_1().border_color(theme.border)
                 })
+                .on_hover(cx.listener(move |app, is_hovered: &bool, _, cx| {
+                    app.set_hovered(id_hover.clone(), *is_hovered, cx);
+                }))
+                .child(tint_layer(
+                    SharedString::from(format!("h-tint-{index}")),
+                    hovered,
+                    8.0,
+                    theme.hover,
+                ))
                 .child(
                     div()
-                        .w(px(120.))
+                        .w(px(168.))
                         .flex_none()
+                        .flex()
+                        .items_center()
                         .child(pill(status_label, fg, bg, true)),
                 )
                 .child(
@@ -186,7 +220,11 @@ pub fn render_history(
                         .gap(px(2.))
                         .child(
                             div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(TEXT_BODY))
+                                .line_height(px(20.))
                                 .text_color(theme.text)
                                 .child(scope_label),
                         )
@@ -198,6 +236,7 @@ pub fn render_history(
                                     .text_ellipsis()
                                     .font_family(FONT_MONO)
                                     .text_size(px(TEXT_TINY))
+                                    .line_height(px(15.))
                                     .text_color(theme.text_faint)
                                     .child(scope_detail),
                             )
@@ -205,13 +244,13 @@ pub fn render_history(
                 )
                 .child(mono_cell(
                     report.files_scanned.to_string(),
-                    76.0,
+                    68.0,
                     theme.text_muted,
                     theme,
                 ))
                 .child(mono_cell(
                     report.detections.len().to_string(),
-                    76.0,
+                    68.0,
                     if report.detections.is_empty() {
                         theme.text_faint
                     } else {
@@ -221,44 +260,37 @@ pub fn render_history(
                 ))
                 .child(mono_cell(
                     format_duration(report.duration_ms, language),
-                    100.0,
+                    88.0,
                     theme.text_muted,
                     theme,
                 ))
                 .child(
                     div()
-                        .w(px(132.))
+                        .w(px(120.))
                         .flex_none()
                         .flex()
                         .justify_end()
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_TINY))
+                        .line_height(px(15.))
                         .text_color(theme.text_faint)
                         .child(format_short_datetime(&report.started_at)),
                 );
             table = table.child(row);
         }
-        page = page.child(panel(theme).child(table));
+        page = page.child(panel(theme).overflow_hidden().child(table));
     } else {
         let total = reports.len();
         let mut cards = div().flex().flex_col();
         for (index, report) in reports.iter().copied().enumerate() {
             let (status_label, fg, bg) = status_visual(report.status, s, theme);
             let (scope_label, scope_detail) = scope_visual(report, &quick_targets, s);
-            let metrics = format!(
-                "{}: {}  ·  {}: {}  ·  {}",
-                s.col_files,
-                report.files_scanned,
-                s.col_threats,
-                report.detections.len(),
-                format_duration(report.duration_ms, language),
-            );
             let card = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(7.))
                 .px(px(16.))
-                .py(px(13.))
+                .py(px(14.))
                 .when(index + 1 < total, |this| {
                     this.border_b_1().border_color(theme.border)
                 })
@@ -271,8 +303,10 @@ pub fn render_history(
                         .child(pill(status_label, fg, bg, true))
                         .child(
                             div()
+                                .flex_none()
                                 .font_family(FONT_MONO)
                                 .text_size(px(TEXT_TINY))
+                                .line_height(px(15.))
                                 .text_color(theme.text_faint)
                                 .child(format_short_datetime(&report.started_at)),
                         ),
@@ -281,6 +315,7 @@ pub fn render_history(
                     div()
                         .text_size(px(TEXT_BODY))
                         .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(20.))
                         .text_color(theme.text)
                         .child(scope_label),
                 )
@@ -292,23 +327,68 @@ pub fn render_history(
                             .text_ellipsis()
                             .font_family(FONT_MONO)
                             .text_size(px(TEXT_TINY))
+                            .line_height(px(15.))
                             .text_color(theme.text_faint)
                             .child(scope_detail),
                     )
                 })
                 .child(
                     div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(TEXT_TINY))
-                        .text_color(theme.text_muted)
-                        .child(metrics),
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .flex_wrap()
+                        .child(compact_metric(
+                            s.col_files,
+                            report.files_scanned.to_string(),
+                            theme.text_muted,
+                            theme,
+                        ))
+                        .child(compact_metric(
+                            s.col_threats,
+                            report.detections.len().to_string(),
+                            if report.detections.is_empty() {
+                                theme.text_faint
+                            } else {
+                                theme.danger
+                            },
+                            theme,
+                        ))
+                        .child(compact_metric(
+                            s.col_duration,
+                            format_duration(report.duration_ms, language),
+                            theme.text_muted,
+                            theme,
+                        )),
                 );
             cards = cards.child(card);
         }
-        page = page.child(panel(theme).child(cards));
+        page = page.child(panel(theme).overflow_hidden().child(cards));
     }
 
     page
+}
+
+fn compact_metric(label: &'static str, value: String, color: gpui::Rgba, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(TEXT_TINY))
+                .line_height(px(15.))
+                .text_color(theme.text_faint)
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(TEXT_TINY))
+                .line_height(px(15.))
+                .text_color(color)
+                .child(value),
+        )
 }
 
 fn mono_cell(value: String, width: f32, color: gpui::Rgba, theme: &Theme) -> Div {
